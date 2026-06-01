@@ -243,19 +243,38 @@ export default function App() {
   async function handleSave(form) {
     setSaving(true);
     setError('');
-    if (editing) {
-      const { error } = await supabase.from('entries').update({ ...form, updated_at: new Date().toISOString() }).eq('id', editing.id);
-      if (error) { setError('Could not save. Try again.'); setSaving(false); return; }
-      setEntries(prev => prev.map(e => e.id === editing.id ? { ...e, ...form } : e));
-    } else {
-      const newEntry = { ...form, id: Date.now().toString(), timeline: [], created_at: new Date().toISOString() };
-      const { error } = await supabase.from('entries').insert([newEntry]);
-      if (error) { setError('Could not save. Try again.'); setSaving(false); return; }
-      setEntries(prev => [newEntry, ...prev]);
+    try {
+      if (editing) {
+        const updateData = {
+          name: form.name,
+          date: form.date,
+          sector: form.sector,
+          verdict: form.verdict,
+          q1: form.q1,
+          q2: form.q2,
+          q3: form.q3,
+          q4: form.q4,
+          q5: form.q5,
+          q6: form.q6,
+          q7: form.q7,
+          notes: form.notes,
+        };
+        const { error } = await supabase.from('entries').update(updateData).eq('id', editing.id);
+        if (error) { setError('Could not save: ' + error.message); setSaving(false); return; }
+        setEntries(prev => prev.map(e => e.id === editing.id ? { ...e, ...updateData } : e));
+      } else {
+        const newEntry = { ...form, id: Date.now().toString(), timeline: [], created_at: new Date().toISOString() };
+        const { error } = await supabase.from('entries').insert([newEntry]);
+        if (error) { setError('Could not save: ' + error.message); setSaving(false); return; }
+        setEntries(prev => [newEntry, ...prev]);
+      }
+      setSaving(false);
+      setView('list');
+      setEditing(null);
+    } catch (e) {
+      setError('Could not save: ' + e.message);
+      setSaving(false);
     }
-    setSaving(false);
-    setView('list');
-    setEditing(null);
   }
 
   async function handleDelete(id) {
