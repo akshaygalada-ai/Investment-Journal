@@ -127,6 +127,23 @@ def download_prices(symbols, chunk=80):
     return closes, volumes
 
 
+def fetch_benchmark(name):
+    """Latest index level, stored so the app can compare you with the index. Best-effort."""
+    import yfinance as yf
+    tickers = {"midcap150": ["NIFTYMIDCAP150.NS", "^NSEMDCP50"],
+               "smallcap250": ["NIFTYSMLCAP250.NS", "^CNXSC"]}.get(name, [])
+    for t in tickers:
+        try:
+            h = yf.Ticker(t).history(period="10d")["Close"].dropna()
+            if len(h):
+                print(f"  benchmark {t}: {h.iloc[-1]:.2f}")
+                return {"ticker": t, "price": float(h.iloc[-1])}
+        except Exception as e:
+            print(f"  benchmark {t}: {e}")
+    print("  benchmark: not available")
+    return None
+
+
 # ---------------------------------------------------------------- metrics
 def compute_metrics(closes, today=None, volumes=None):
     today = pd.Timestamp(today or dt.date.today())
@@ -302,8 +319,8 @@ def run_universe(name, cfg, run_date, db):
     print("  BUY :", [s for s, a in actions.items() if a == "BUY"])
     print("  SELL:", gone)
     fl = ranked[ranked["flag"].notna()]
-    print(f"  Warnings on {len(fl)} stocks (notes only, ranking unchanged). Within top {cfg['buffer'] + 5}:")
-    for r in fl[fl["rank"] <= cfg["buffer"] + 5].itertuples():
+    print(f"  Warnings on {len(fl)} stocks (notes only, ranking unchanged). Within top {cfg['buffer_size'] + 5}:")
+    for r in fl[fl["rank"] <= cfg["buffer_size"] + 5].itertuples():
         print(f"    #{r.rank} {r.symbol}: {r.flag}  (traded ~Rs {r.traded_value_cr or 0:.2f} cr/day)")
     print(f"  rebalance due: {due}")
 

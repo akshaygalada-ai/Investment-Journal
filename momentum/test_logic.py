@@ -94,6 +94,35 @@ def test_circuit_flag():
     assert "CIRCUIT" in str(met.set_index("symbol").loc["S5", "flag"])
 
 
+def test_full_run_with_fakes():
+    """Runs run_universe end to end with fake downloads and a fake database."""
+    import io, contextlib
+    c = make_closes(n=300, k=60)
+    vol = pd.DataFrame(5_000_000, index=c.index, columns=c.columns)
+    cons = pd.DataFrame({"symbol": list(c.columns), "name": list(c.columns), "industry": "x"})
+
+    class FakeDB:
+        def __init__(self): self.tables = {}
+        def get_holdings(self, u): return []
+        def upsert(self, table, rows, conflict): self.tables.setdefault(table, []).extend(rows)
+
+    orig = (m.fetch_constituents, m.download_prices, m.fetch_benchmark)
+    m.fetch_constituents = lambda cfg: cons
+    m.download_prices = lambda syms: (c, vol)
+    m.fetch_benchmark = lambda name: {"ticker": "X", "price": 123.0}
+    try:
+        db = FakeDB()
+        cfg = dict(m.UNIVERSES["smallcap250"], count_range=(1, 999))
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.run_universe("smallcap250", cfg, dt.date.today(), db)
+    finally:
+        m.fetch_constituents, m.download_prices, m.fetch_benchmark = orig
+    assert len(db.tables["momentum_ranks"]) == 60
+    assert db.tables["momentum_runs"][0]["notes"]["benchmark"]["price"] == 123.0
+    assert len(db.tables["momentum_state"][0]["holdings"]) == 20
+    assert "traded_value_cr" in db.tables["momentum_ranks"][0]
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
