@@ -55,7 +55,7 @@ function StandingSearch({ entries }) {
   }, []);
 
   useEffect(() => {
-    const term = q.replace(/[^a-zA-Z0-9 &.\-]/g, '').trim();
+    const term = q.replace(/[^a-zA-Z0-9 &.-]/g, '').trim();
     if (term.length < 2) { setRes(null); return undefined; }
     let alive = true;
     const t = setTimeout(async () => {
