@@ -1,0 +1,25 @@
+name: Weekly momentum ranking
+
+on:
+  schedule:
+    - cron: "30 3 * * 0"   # Sunday 09:00 IST
+  workflow_dispatch:
+
+jobs:
+  rank:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r momentum/requirements.txt
+      - run: python momentum/momentum.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: momentum-output
+          path: momentum/output/
