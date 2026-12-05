@@ -206,7 +206,11 @@ def update_portfolio(ranked, prev_holdings, size, buffer):
 # ---------------------------------------------------------------- supabase
 class Supabase:
     def __init__(self, url, key):
-        self.base = url.rstrip("/") + "/rest/v1"
+        url = "".join(url.split()).rstrip("/")
+        if url.endswith("/rest/v1"):
+            url = url[: -len("/rest/v1")]
+        key = "".join(key.split())
+        self.base = url + "/rest/v1"
         self.h = {"apikey": key, "Content-Type": "application/json"}
         if not key.startswith("sb_"):  # legacy JWT keys also go in Authorization
             self.h["Authorization"] = f"Bearer {key}"
@@ -214,7 +218,8 @@ class Supabase:
     def get_holdings(self, universe):
         r = requests.get(f"{self.base}/momentum_state", headers=self.h,
                          params={"universe": f"eq.{universe}", "select": "holdings"}, timeout=30)
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
         j = r.json()
         return j[0]["holdings"] if j else []
 
