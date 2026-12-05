@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { supabase } from './supabase';
-import { derive } from './momentumLogic';
+import { derive, flagInfo, matchJournal } from './momentumLogic';
 
 const UNIVERSES = {
   midcap150: { label: 'Midcap 150', size: 15, buffer: 15, rule: 'Top 15 · rebalance 1st & 16th · no buffer' },
@@ -35,15 +35,117 @@ function Move({ v }) {
   return <span style={{ color: v > 0 ? GREEN : RED }}>{v > 0 ? '▲' : '▼'}{Math.abs(v)}</span>;
 }
 
+
+function StandingSearch({ entries }) {
+  const [q, setQ] = useState('');
+  const [res, setRes] = useState(null); // null = idle, [] = none found
+  const [busy, setBusy] = useState(false);
+  const [dates, setDates] = useState({});
+
+  useEffect(() => {
+    (async () => {
+      const out = {};
+      for (const u of Object.keys(UNIVERSES)) {
+        const r = await supabase.from('momentum_runs').select('run_date').eq('universe', u)
+          .order('run_date', { ascending: false }).limit(1);
+        if (r.data && r.data[0]) out[u] = r.data[0].run_date;
+      }
+      setDates(out);
+    })();
+  }, []);
+
+  useEffect(() => {
+    const term = q.replace(/[^a-zA-Z0-9 &.\-]/g, '').trim();
+    if (term.length < 2) { setRes(null); return undefined; }
+    let alive = true;
+    const t = setTimeout(async () => {
+      setBusy(true);
+      const found = [];
+      for (const u of Object.keys(UNIVERSES)) {
+        if (!dates[u]) continue;
+        const r = await supabase.from('momentum_ranks')
+          .select('universe,symbol,name,rank,z_avg,ret_1y,ret_6m,flag,traded_value_cr')
+          .eq('universe', u).eq('run_date', dates[u])
+          .or(`symbol.ilike.%${term}%,name.ilike.%${term}%`)
+          .order('rank', { ascending: true }).limit(8);
+        if (r.data) found.push(...r.data);
+      }
+      if (alive) { setRes(found); setBusy(false); }
+    }, 250);
+    return () => { alive = false; clearTimeout(t); };
+  }, [q, dates]);
+
+  const verdict = (r) => {
+    const c = UNIVERSES[r.universe];
+    if (r.rank <= c.size) return { t: `In the top ${c.size}: a buy candidate if you have a free slot`, color: GREEN };
+    if (r.rank <= c.buffer) return { t: `Rank ${r.rank}: ${c.size === c.buffer ? 'outside' : 'inside the hold zone but not a buy'}`, color: '#854d0e' };
+    return { t: `Outside the portfolio zone (top ${c.buffer})`, color: RED };
+  };
+
+  return (
+    <div className="mom-search">
+      <div className="search-wrap">
+        <span className="search-icon">🔍</span>
+        <input className="search-inp" value={q} onChange={e => setQ(e.target.value)}
+          placeholder="Where does a stock stand? Type a name or symbol..." />
+      </div>
+      {busy && <div className="mom-meta">Searching...</div>}
+      {res && res.length === 0 && !busy && (
+        <div className="mom-meta">
+          Not found in the Midcap 150 or Smallcap 250 ranking. It may belong to another index, or it has under a year of price history and is not ranked.
+        </div>
+      )}
+      {res && res.map(r => {
+        const v = verdict(r);
+        const total = UNIVERSES[r.universe].label;
+        return (
+          <div key={r.universe + r.symbol} className="card mom-block">
+            <div className="mom-sym">{r.symbol} <span className="mom-name" style={{ display: 'inline' }}>{r.name}</span></div>
+            <div className="mom-meta" style={{ marginBottom: 4 }}>
+              {total} · <strong>Rank {r.rank}</strong> · Score {r.z_avg == null ? '–' : r.z_avg.toFixed(2)} · 1Y <Pct0 v={r.ret_1y} /> · 6M <Pct0 v={r.ret_6m} />
+            </div>
+            <div style={{ fontSize: 12, color: v.color, fontWeight: 600 }}>{v.t}</div>
+            <Notes flag={r.flag} traded={r.traded_value_cr} />
+            <div style={{ marginTop: 6 }}><JournalTag entry={matchJournal(entries, r.name)} showEmpty /></div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const VERDICT_STYLE = {
+  hold: { bg: '#DCFCE7', color: GREEN, label: 'Hold / Buy' },
+  watch: { bg: '#FEF9C3', color: '#854d0e', label: 'Watch more' },
+  avoid: { bg: '#FEE2E2', color: RED, label: 'Avoid' },
+  undecided: { bg: '#F1F5F9', color: '#475569', label: 'Undecided' },
+};
+
+function Notes({ flag, traded }) {
+  const f = flagInfo(flag, traded);
+  if (!f.length) return null;
+  return <div>{f.map(x => <span key={x.key} className="mom-warn" title={x.hint}>⚠ {x.label}</span>)}</div>;
+}
+
+function JournalTag({ entry, showEmpty }) {
+  if (!entry) return showEmpty ? <span className="mom-jr mom-jr-none">📓 Not researched yet</span> : null;
+  const v = VERDICT_STYLE[entry.verdict] || VERDICT_STYLE.undecided;
+  return <span className="mom-jr" style={{ background: v.bg, color: v.color }}>📓 Journal: {v.label}</span>;
+}
+
 export default function Momentum() {
   const [uni, setUni] = useState('smallcap250');
   const [view, setView] = useState('week');
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [query, setQuery] = useState('');
   const [showAll, setShowAll] = useState(false);
+  const [entries, setEntries] = useState([]);
   const cfg = UNIVERSES[uni];
+
+  useEffect(() => {
+    supabase.from('entries').select('id,name,verdict').then(r => { if (r.data) setEntries(r.data); });
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -90,11 +192,9 @@ export default function Momentum() {
   const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg }) : null), [data, cfg]);
   const heldSet = new Set(data ? data.holdings : []);
 
-  const q = query.trim().toLowerCase();
   let table = [];
   if (d) {
-    if (q) table = d.rows.filter(r => r.symbol.toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q));
-    else table = showAll ? d.rows : d.rows.slice(0, cfg.buffer + 5);
+    table = showAll ? d.rows : d.rows.slice(0, cfg.buffer + 5);
   }
 
   return (
@@ -106,9 +206,11 @@ export default function Momentum() {
         </div>
       </div>
 
+      <StandingSearch entries={entries} />
+
       <div className="filter-row">
         {Object.entries(UNIVERSES).map(([k, v]) => (
-          <button key={k} onClick={() => { setUni(k); setShowAll(false); setQuery(''); }}
+          <button key={k} onClick={() => { setUni(k); setShowAll(false); }}
             className={`filter-btn ${uni === k ? 'active' : ''}`}
             style={uni === k ? { background: '#f1f5f9', color: '#0f172a', borderColor: '#0f172a' } : {}}>{v.label}</button>
         ))}
@@ -134,15 +236,10 @@ export default function Momentum() {
       {/* ---------------- THIS WEEK ---------------- */}
       {!loading && d && view === 'week' && (
         <>
-          <div className="search-wrap">
-            <span className="search-icon">🔍</span>
-            <input className="search-inp" value={query} onChange={e => setQuery(e.target.value)}
-              placeholder="Search any stock in this universe..." />
-          </div>
           <div className="card">
             <table className="mom-table">
               <thead>
-                <tr><th>#</th><th>Stock</th><th>Move</th><th>1W</th><th>1Y</th><th>6M</th><th></th></tr>
+                <tr><th>#</th><th>Stock</th><th>Score</th><th>Move</th><th>1W</th><th>1Y</th><th>6M</th></tr>
               </thead>
               <tbody>
                 {table.map(r => {
@@ -151,26 +248,28 @@ export default function Momentum() {
                     <tr key={r.symbol} className={r.rank <= cfg.size ? 'mom-top' : ''}>
                       <td>{r.rank}</td>
                       <td>
-                        <div className="mom-sym">{r.symbol}{heldSet.has(r.symbol) && <span className="mom-held"> ●</span>}{r.flag && <span title="Single-day move over 35%"> ⚠</span>}</div>
+                        <div className="mom-sym">{r.symbol}{heldSet.has(r.symbol) && <span className="mom-held"> ●</span>}</div>
                         <div className="mom-name">{r.name}</div>
+                        <Notes flag={r.flag} traded={r.traded_value_cr} />
+                        <JournalTag entry={matchJournal(entries, r.name)} showEmpty={r.rank <= cfg.size} />
+                        {r.action && st && <span className="mom-badge" style={{ background: st.bg, color: st.color }}>{r.action.replace(' (no vacancy)', '')}</span>}
                       </td>
+                      <td><strong>{r.z_avg == null ? '–' : r.z_avg.toFixed(2)}</strong></td>
                       <td><Move v={r.move} /></td>
                       <td><Chg v={r.wk} d={1} /></td>
                       <td><Pct0 v={r.ret_1y} /></td>
                       <td><Pct0 v={r.ret_6m} /></td>
-                      <td>{r.action && st && <span className="mom-badge" style={{ background: st.bg, color: st.color }}>{r.action.replace(' (no vacancy)', '')}</span>}</td>
                     </tr>
                   );
                 })}
-                {table.length === 0 && <tr><td colSpan="7" className="mom-na">No match. If you expected it here, it may not be in this index.</td></tr>}
               </tbody>
             </table>
-            {!q && d.rows.length > table.length && (
+            {d.rows.length > table.length && (
               <button className="btn-sm mom-more" onClick={() => setShowAll(true)}>Show all {d.rows.length}</button>
             )}
           </div>
           <div className="the-rule">
-            <strong>How to read:</strong> Move = change in rank since last week (▲ up, ▼ down). 1W = price change since last week's run. 1Y and 6M are price returns. ● = in your paper portfolio. ⚠ = a single-day move over 35% in the last year, so check the chart for a split or data error. This is a rules-based list. It does not place any trade.
+            <strong>How to read:</strong> Score = the momentum score (higher is better; 1 or more is strong). Move = change in rank since last week (▲ up, ▼ down). 1W = price change since last week's run. 1Y and 6M are price returns. ● = in your paper portfolio. ⚠ tags are notes only and never change a rank: low liquidity (hard to enter or exit), circuit-prone (recent days stuck near the 5% band, so also check NSE's ASM/GSM lists yourself), or a big 1-day move (check for a split or bonus). 📓 shows whether you have already researched the company in your journal. A stock that tops this list should still pass your own checks before you buy. This is a rules-based list and does not place any trade.
           </div>
         </>
       )}
@@ -210,7 +309,12 @@ export default function Momentum() {
                     const s = STATUS_STYLE[h.status];
                     return (
                       <tr key={h.symbol}>
-                        <td><div className="mom-sym">{h.symbol}</div><div className="mom-name">{h.name}</div></td>
+                        <td>
+                          <div className="mom-sym">{h.symbol}</div>
+                          <div className="mom-name">{h.name}</div>
+                          <Notes flag={h.flag} traded={h.traded} />
+                          <JournalTag entry={matchJournal(entries, h.name)} showEmpty />
+                        </td>
                         <td>{price(h.entry)}</td>
                         <td>{price(h.price)}</td>
                         <td><Chg v={h.ret} d={0} /></td>

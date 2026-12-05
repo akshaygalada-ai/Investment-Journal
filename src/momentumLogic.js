@@ -52,6 +52,7 @@ export function derive({ runs, latestRanks, prevRanks, holdings, trades, cfg }) 
       entry: o ? o.price : null, entry_date: o ? o.date : null,
       weeks: o && latest ? Math.floor(days(latest.run_date, o.date) / 7) : null,
       ret, wk: r ? r.wk : null, status,
+      flag: r ? r.flag : null, traded: r ? r.traded_value_cr : null,
     };
   }).sort((a, b) => (b.ret == null ? -9 : b.ret) - (a.ret == null ? -9 : a.ret));
 
@@ -86,4 +87,41 @@ export function derive({ runs, latestRanks, prevRanks, holdings, trades, cfg }) 
 
   return { latest, rows, held, avgRet, benchRet, closed, closedSummary, history,
     benchStart: startRun ? startRun.run_date : null };
+}
+
+
+// ---- notes only: these never change a rank ----
+const FLAG_TEXT = {
+  VLOW_LIQ: 'Very low liquidity',
+  LOW_LIQ: 'Low liquidity',
+  CIRCUIT: 'Circuit-prone',
+  BIG_MOVE: 'Big 1-day move',
+};
+export function flagInfo(flag, traded) {
+  if (!flag) return [];
+  return String(flag).split(',').filter(Boolean).map(f => ({
+    key: f,
+    label: FLAG_TEXT[f] || f,
+    hint: f === 'VLOW_LIQ' || f === 'LOW_LIQ'
+      ? `Median daily traded value is about Rs ${traded == null ? '?' : Number(traded).toFixed(2)} crore. Check you can enter and exit your size.`
+      : f === 'CIRCUIT'
+        ? 'Several recent days moved almost exactly 5%, which is a sign of a 5% circuit band. Check NSE ASM/GSM lists.'
+        : 'A single-day move over 35% in the last year. Check the chart for a split, bonus or data error.',
+  }));
+}
+
+const STOP = ['limited', 'ltd', 'the', 'pvt', 'private', 'and', 'company', 'co', 'corporation', 'corp'];
+export function normName(n) {
+  return String(n || '').toLowerCase().replace(/&/g, ' ').replace(/[^a-z0-9 ]/g, ' ')
+    .split(/\s+/).filter(w => w && !STOP.includes(w)).join('');
+}
+// find a journal entry for an index stock by company name
+export function matchJournal(entries, name) {
+  const n = normName(name);
+  if (n.length < 4) return null;
+  for (const e of entries || []) {
+    const en = normName(e.name);
+    if (en.length >= 4 && (en === n || en.includes(n) || n.includes(en))) return e;
+  }
+  return null;
 }

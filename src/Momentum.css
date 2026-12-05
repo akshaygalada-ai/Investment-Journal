@@ -25,3 +25,9 @@
 .mom-sect { margin: 18px 0 8px; font-size: 13px; font-weight: 600; color: #475569; }
 .mom-table td { white-space: nowrap; }
 .mom-table td:nth-child(2) { white-space: normal; }
+.mom-search { margin-bottom: 12px; }
+.mom-table { min-width: 0; }
+.card { overflow-x: auto; }
+.mom-warn { display: inline-block; font-size: 10px; background: #FEF3C7; color: #92400e; padding: 1px 7px; border-radius: 99px; margin: 3px 4px 0 0; }
+.mom-jr { display: inline-block; font-size: 10px; padding: 1px 7px; border-radius: 99px; margin-top: 3px; font-weight: 600; }
+.mom-jr-none { background: #F1F5F9; color: #64748b; font-weight: 400; }

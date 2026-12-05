@@ -23,6 +23,11 @@ import requests
 LOOKBACK_1Y = 252
 LOOKBACK_6M = 126
 BIG_MOVE = 0.35
+LOW_LIQ_CR = 1.0       # median daily traded value below this (Rs crore) -> LOW_LIQ note
+VERY_LOW_LIQ_CR = 0.25  # below this -> VLOW_LIQ note
+LIQ_DAYS = 60
+CIRCUIT_BAND = (0.0485, 0.0515)  # a +/-5% day looks like a 5% circuit band
+CIRCUIT_MIN_DAYS = 3             # at least this many such days in the last 30
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 UNIVERSES = {
@@ -89,7 +94,7 @@ def fetch_constituents(cfg):
 # ---------------------------------------------------------------- prices
 def download_prices(symbols, chunk=80):
     import yfinance as yf
-    frames = []
+    cframes, vframes = [], []
     for i in range(0, len(symbols), chunk):
         part = symbols[i:i + chunk]
         tickers = [s + ".NS" for s in part]
@@ -97,42 +102,33 @@ def download_prices(symbols, chunk=80):
             try:
                 d = yf.download(tickers, period="2y", interval="1d", auto_adjust=True,
                                 progress=False, threads=True)
-                close = d["Close"] if "Close" in d else d
-                if isinstance(close, pd.Series):
-                    close = close.to_frame(tickers[0])
+                close = d["Close"]
+                vol = d["Volume"] if "Volume" in d else pd.DataFrame(index=close.index)
+                for f in (close, vol):
+                    if isinstance(f, pd.Series):
+                        f = f.to_frame(tickers[0])
+                close = close.to_frame(tickers[0]) if isinstance(close, pd.Series) else close
+                vol = vol.to_frame(tickers[0]) if isinstance(vol, pd.Series) else vol
                 close.columns = [c.replace(".NS", "") for c in close.columns]
-                frames.append(close)
+                vol.columns = [c.replace(".NS", "") for c in vol.columns]
+                cframes.append(close)
+                vframes.append(vol)
                 break
             except Exception as e:
                 print(f"  chunk {i} attempt {attempt + 1}: {e}")
                 time.sleep(5 * (attempt + 1))
         time.sleep(2)
-    if not frames:
+    if not cframes:
         raise RuntimeError("No price data downloaded")
-    closes = pd.concat(frames, axis=1)
-    closes = closes.loc[:, ~closes.columns.duplicated()]
-    return closes.sort_index()
-
-
-def fetch_benchmark(name):
-    """Latest index level, stored so the app can compare you with the index. Best-effort."""
-    import yfinance as yf
-    tickers = {"midcap150": ["NIFTYMIDCAP150.NS", "^NSEMDCP50"],
-               "smallcap250": ["NIFTYSMLCAP250.NS", "^CNXSC"]}.get(name, [])
-    for t in tickers:
-        try:
-            h = yf.Ticker(t).history(period="10d")["Close"].dropna()
-            if len(h):
-                print(f"  benchmark {t}: {h.iloc[-1]:.2f}")
-                return {"ticker": t, "price": float(h.iloc[-1])}
-        except Exception as e:
-            print(f"  benchmark {t}: {e}")
-    print("  benchmark: not available")
-    return None
+    closes = pd.concat(cframes, axis=1)
+    closes = closes.loc[:, ~closes.columns.duplicated()].sort_index()
+    volumes = pd.concat(vframes, axis=1)
+    volumes = volumes.loc[:, ~volumes.columns.duplicated()].sort_index()
+    return closes, volumes
 
 
 # ---------------------------------------------------------------- metrics
-def compute_metrics(closes, today=None):
+def compute_metrics(closes, today=None, volumes=None):
     today = pd.Timestamp(today or dt.date.today())
     rows, excluded = [], []
     for sym in closes.columns:
@@ -151,10 +147,26 @@ def compute_metrics(closes, today=None):
             continue
         ret1 = s.iloc[-1] / s.iloc[-1 - LOOKBACK_1Y] - 1
         ret6 = s.iloc[-1] / s.iloc[-1 - LOOKBACK_6M] - 1
-        flag = "BIG_MOVE" if (r1.abs() > BIG_MOVE).any() else None
+        traded = None
+        if volumes is not None and sym in volumes.columns:
+            tv = (s * volumes[sym].reindex(s.index)).iloc[-LIQ_DAYS:].median() / 1e7
+            if tv == tv:
+                traded = float(tv)
+        flags = []
+        if (r1.abs() > BIG_MOVE).any():
+            flags.append("BIG_MOVE")
+        if traded is not None:
+            if traded < VERY_LOW_LIQ_CR:
+                flags.append("VLOW_LIQ")
+            elif traded < LOW_LIQ_CR:
+                flags.append("LOW_LIQ")
+        ar = r.iloc[-30:].abs()
+        if ((ar >= CIRCUIT_BAND[0]) & (ar <= CIRCUIT_BAND[1])).sum() >= CIRCUIT_MIN_DAYS:
+            flags.append("CIRCUIT")
+        flag = ",".join(flags) or None
         rows.append(dict(symbol=sym, ret_1y=ret1, ret_6m=ret6, ratio_1y=ret1 / sd1,
                          ratio_6m=ret6 / sd6, last_price=float(s.iloc[-1]),
-                         last_date=str(s.index[-1].date()), flag=flag))
+                         last_date=str(s.index[-1].date()), flag=flag, traded_value_cr=traded))
     return pd.DataFrame(rows), excluded
 
 
@@ -265,8 +277,8 @@ def clean(v):
 def run_universe(name, cfg, run_date, db):
     print(f"\n=== {name} ===")
     cons = fetch_constituents(cfg)
-    closes = download_prices(list(cons["symbol"]))
-    metrics, excluded = compute_metrics(closes, run_date)
+    closes, volumes = download_prices(list(cons["symbol"]))
+    metrics, excluded = compute_metrics(closes, run_date, volumes)
     if len(metrics) < 0.85 * len(cons):
         raise RuntimeError(f"Only {len(metrics)}/{len(cons)} ranked - aborting (data problem)")
     ranked = rank_universe(metrics, cons)
@@ -289,7 +301,10 @@ def run_universe(name, cfg, run_date, db):
           .to_string(index=False, float_format=lambda x: f"{x:.3f}"))
     print("  BUY :", [s for s, a in actions.items() if a == "BUY"])
     print("  SELL:", gone)
-    print("  Flags:", list(ranked.loc[ranked["flag"].notna(), "symbol"]))
+    fl = ranked[ranked["flag"].notna()]
+    print(f"  Warnings on {len(fl)} stocks (notes only, ranking unchanged). Within top {cfg['buffer'] + 5}:")
+    for r in fl[fl["rank"] <= cfg["buffer"] + 5].itertuples():
+        print(f"    #{r.rank} {r.symbol}: {r.flag}  (traded ~Rs {r.traded_value_cr or 0:.2f} cr/day)")
     print(f"  rebalance due: {due}")
 
     if db:
@@ -298,6 +313,7 @@ def run_universe(name, cfg, run_date, db):
             run_date=str(run_date), universe=name, symbol=r.symbol, name=r.name, industry=r.industry,
             rank=r.rank, ret_1y=r.ret_1y, ret_6m=r.ret_6m, ratio_1y=r.ratio_1y, ratio_6m=r.ratio_6m,
             z_1y=r.z_1y, z_6m=r.z_6m, z_avg=r.z_avg, last_price=r.last_price,
+            traded_value_cr=r.traded_value_cr,
             action=r.action if apply else None, flag=r.flag).items()}
             for r in ranked.itertuples()]
         db.upsert("momentum_ranks", rows, "run_date,universe,symbol")

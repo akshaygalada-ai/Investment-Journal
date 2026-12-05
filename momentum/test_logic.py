@@ -68,6 +68,32 @@ def test_rebalance_window():
     assert m.rebalance_window("fortnightly", d(2026, 12, 13)) == d(2026, 12, 16)
 
 
+def test_warning_flags_do_not_change_rank():
+    c = make_closes()
+    vol_hi = pd.DataFrame(5_000_000, index=c.index, columns=c.columns)
+    vol_lo = vol_hi.copy()
+    vol_lo["S39"] = 100  # tiny volume on the best stock
+    base, _ = m.compute_metrics(c, dt.date.today())
+    withv, _ = m.compute_metrics(c, dt.date.today(), vol_lo)
+    cons = pd.DataFrame({"symbol": base["symbol"], "name": base["symbol"], "industry": "x"})
+    r1 = m.rank_universe(base, cons)["symbol"].tolist()
+    r2 = m.rank_universe(withv, cons)["symbol"].tolist()
+    assert r1 == r2  # ranking identical with or without liquidity data
+    f = withv.set_index("symbol")["flag"]
+    assert "VLOW_LIQ" in str(f["S39"]) and "LOW_LIQ" not in str(f["S0"])
+
+
+def test_circuit_flag():
+    c = make_closes()
+    p = c["S5"].copy()
+    for k in (-3, -6, -9):  # three exactly +5% days recently
+        p.iloc[k:] = p.iloc[k:] * 1.0
+        p.iloc[k] = p.iloc[k - 1] * 1.05
+    c["S5"] = p
+    met, _ = m.compute_metrics(c, dt.date.today())
+    assert "CIRCUIT" in str(met.set_index("symbol").loc["S5", "flag"])
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
