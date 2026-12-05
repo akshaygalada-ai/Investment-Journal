@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Weekly momentum ranking for Nifty Midcap 150 and Nifty Smallcap 250.
+
+Rules (visuarchie's ValuePickr strategies):
+  score = avg( Z(ret_1y / std_1y), Z(ret_6m / std_6m) ), Z-scored across the universe.
+  Midcap 150  : 15 stocks, rebalance 1st & 16th, NO buffer.
+  Smallcap 250: 20 stocks, rebalance weekly (Monday), hold until rank 25,
+                new entrants only fill vacancies (best rank first).
+The constituent list is re-downloaded on every run so index changes flow through.
+"""
+import os
+import sys
+import time
+import json
+import datetime as dt
+from io import StringIO
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+LOOKBACK_1Y = 252
+LOOKBACK_6M = 126
+BIG_MOVE = 0.35
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+UNIVERSES = {
+    "midcap150": dict(
+        portfolio_size=15, buffer_size=15, schedule="fortnightly", count_range=(140, 160),
+        urls=[
+            "https://niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv",
+            "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+            "https://archives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
+        ],
+        local_file=os.path.join(HERE, "constituents", "midcap150.csv"),
+    ),
+    "smallcap250": dict(
+        portfolio_size=20, buffer_size=25, schedule="weekly", count_range=(235, 265),
+        urls=[
+            "https://niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
+            "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+            "https://archives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
+        ],
+        local_file=os.path.join(HERE, "constituents", "smallcap250.csv"),
+    ),
+}
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
+
+
+# ---------------------------------------------------------------- constituents
+def parse_constituents(text):
+    df = pd.read_csv(StringIO(text))
+    df.columns = [c.strip() for c in df.columns]
+    if "Symbol" not in df.columns or "Company Name" not in df.columns:
+        raise ValueError("CSV missing Symbol / Company Name columns")
+    out = pd.DataFrame({
+        "symbol": df["Symbol"].astype(str).str.strip(),
+        "name": df["Company Name"].astype(str).str.strip(),
+        "industry": df["Industry"].astype(str).str.strip() if "Industry" in df.columns else None,
+    })
+    return out.drop_duplicates("symbol").reset_index(drop=True)
+
+
+def fetch_constituents(cfg):
+    lo, hi = cfg["count_range"]
+    for url in cfg["urls"]:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=30)
+            r.raise_for_status()
+            df = parse_constituents(r.text)
+            if lo <= len(df) <= hi:
+                print(f"  constituents: {len(df)} from {url}")
+                return df
+            print(f"  {url}: unexpected count {len(df)}")
+        except Exception as e:
+            print(f"  {url}: {e}")
+    lf = cfg["local_file"]
+    if os.path.exists(lf):
+        with open(lf, encoding="utf-8") as f:
+            df = parse_constituents(f.read())
+        if lo <= len(df) <= hi:
+            print(f"  constituents: {len(df)} from LOCAL FALLBACK {lf} (may be stale)")
+            return df
+    raise RuntimeError("No valid constituent list available")
+
+
+# ---------------------------------------------------------------- prices
+def download_prices(symbols, chunk=80):
+    import yfinance as yf
+    frames = []
+    for i in range(0, len(symbols), chunk):
+        part = symbols[i:i + chunk]
+        tickers = [s + ".NS" for s in part]
+        for attempt in range(3):
+            try:
+                d = yf.download(tickers, period="2y", interval="1d", auto_adjust=True,
+                                progress=False, threads=True)
+                close = d["Close"] if "Close" in d else d
+                if isinstance(close, pd.Series):
+                    close = close.to_frame(tickers[0])
+                close.columns = [c.replace(".NS", "") for c in close.columns]
+                frames.append(close)
+                break
+            except Exception as e:
+                print(f"  chunk {i} attempt {attempt + 1}: {e}")
+                time.sleep(5 * (attempt + 1))
+        time.sleep(2)
+    if not frames:
+        raise RuntimeError("No price data downloaded")
+    closes = pd.concat(frames, axis=1)
+    closes = closes.loc[:, ~closes.columns.duplicated()]
+    return closes.sort_index()
+
+
+# ---------------------------------------------------------------- metrics
+def compute_metrics(closes, today=None):
+    today = pd.Timestamp(today or dt.date.today())
+    rows, excluded = [], []
+    for sym in closes.columns:
+        s = closes[sym].dropna()
+        if len(s) < LOOKBACK_1Y + 1:
+            excluded.append((sym, f"only {len(s)} days of history"))
+            continue
+        if (today - s.index[-1]).days > 7:
+            excluded.append((sym, f"stale, last price {s.index[-1].date()}"))
+            continue
+        r = s.pct_change().dropna()
+        r1, r6 = r.iloc[-LOOKBACK_1Y:], r.iloc[-LOOKBACK_6M:]
+        sd1, sd6 = r1.std(), r6.std()
+        if not sd1 or not sd6 or np.isnan(sd1) or np.isnan(sd6):
+            excluded.append((sym, "zero/NaN volatility"))
+            continue
+        ret1 = s.iloc[-1] / s.iloc[-1 - LOOKBACK_1Y] - 1
+        ret6 = s.iloc[-1] / s.iloc[-1 - LOOKBACK_6M] - 1
+        flag = "BIG_MOVE" if (r1.abs() > BIG_MOVE).any() else None
+        rows.append(dict(symbol=sym, ret_1y=ret1, ret_6m=ret6, ratio_1y=ret1 / sd1,
+                         ratio_6m=ret6 / sd6, last_price=float(s.iloc[-1]),
+                         last_date=str(s.index[-1].date()), flag=flag))
+    return pd.DataFrame(rows), excluded
+
+
+def zscore(x):
+    x = pd.Series(x, dtype=float)
+    sd = x.std(ddof=0)
+    return (x - x.mean()) / sd if sd else x * 0.0
+
+
+def rank_universe(metrics, constituents):
+    m = metrics.merge(constituents, on="symbol", how="left").copy()
+    m["z_1y"] = zscore(m["ratio_1y"]).values
+    m["z_6m"] = zscore(m["ratio_6m"]).values
+    m["z_avg"] = (m["z_1y"] + m["z_6m"]) / 2
+    m = m.sort_values("z_avg", ascending=False).reset_index(drop=True)
+    m["rank"] = np.arange(1, len(m) + 1)
+    return m
+
+
+# ---------------------------------------------------------------- schedule
+def rebalance_window(schedule, run_date):
+    """Return the rebalance date this run is meant to prepare (run on Sunday for Monday),
+    or None. weekly: always. fortnightly: only if the 1st/16th falls in run_date+1..+7."""
+    if schedule == "weekly":
+        return run_date + dt.timedelta(days=1)
+    for k in range(1, 8):
+        d = run_date + dt.timedelta(days=k)
+        if d.day in (1, 16):
+            return d
+    return None
+
+
+# ---------------------------------------------------------------- portfolio rules
+def update_portfolio(ranked, prev_holdings, size, buffer):
+    rank_of = dict(zip(ranked["symbol"], ranked["rank"]))
+    actions = {}
+    if not prev_holdings:
+        new = list(ranked["symbol"].iloc[:size])
+        for s in new:
+            actions[s] = "BUY"
+        return new, actions, []
+    keep, gone = [], []
+    for s in prev_holdings:
+        r = rank_of.get(s)
+        if r is not None and r <= buffer:
+            keep.append(s)
+            actions[s] = "HOLD" if r <= size else "HOLD (buffer)"
+        else:
+            gone.append(s)
+            actions[s] = "SELL"
+    vacancies = size - len(keep)
+    new = list(keep)
+    for s in ranked["symbol"]:
+        if vacancies <= 0:
+            break
+        if s not in keep:
+            new.append(s)
+            actions[s] = "BUY"
+            vacancies -= 1
+    for s in ranked["symbol"]:
+        if s not in actions and rank_of[s] <= size:
+            actions[s] = "WAIT (no vacancy)"
+    return new, actions, gone
+
+
+# ---------------------------------------------------------------- supabase
+class Supabase:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/rest/v1"
+        self.h = {"apikey": key, "Content-Type": "application/json"}
+        if not key.startswith("sb_"):  # legacy JWT keys also go in Authorization
+            self.h["Authorization"] = f"Bearer {key}"
+
+    def get_holdings(self, universe):
+        r = requests.get(f"{self.base}/momentum_state", headers=self.h,
+                         params={"universe": f"eq.{universe}", "select": "holdings"}, timeout=30)
+        r.raise_for_status()
+        j = r.json()
+        return j[0]["holdings"] if j else []
+
+    def upsert(self, table, rows, conflict):
+        if not rows:
+            return
+        h = dict(self.h, Prefer="resolution=merge-duplicates")
+        for i in range(0, len(rows), 200):
+            r = requests.post(f"{self.base}/{table}", headers=h, params={"on_conflict": conflict},
+                              data=json.dumps(rows[i:i + 200]), timeout=60)
+            if not r.ok:
+                raise RuntimeError(f"{table} upsert failed: {r.status_code} {r.text[:300]}")
+
+
+def clean(v):
+    if isinstance(v, (np.floating, float)):
+        return None if np.isnan(v) else float(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    return v
+
+
+# ---------------------------------------------------------------- run
+def run_universe(name, cfg, run_date, db):
+    print(f"\n=== {name} ===")
+    cons = fetch_constituents(cfg)
+    closes = download_prices(list(cons["symbol"]))
+    metrics, excluded = compute_metrics(closes, run_date)
+    if len(metrics) < 0.85 * len(cons):
+        raise RuntimeError(f"Only {len(metrics)}/{len(cons)} ranked - aborting (data problem)")
+    ranked = rank_universe(metrics, cons)
+    print(f"  ranked {len(ranked)}/{len(cons)}; excluded {len(excluded)}")
+    for s, why in excluded[:15]:
+        print(f"    excluded {s}: {why}")
+
+    due = rebalance_window(cfg["schedule"], run_date)
+    prev = db.get_holdings(name) if db else []
+    new, actions, gone = update_portfolio(ranked, prev, cfg["portfolio_size"], cfg["buffer_size"])
+    ranked["action"] = ranked["symbol"].map(actions)
+
+    outdir = os.path.join(HERE, "output")
+    os.makedirs(outdir, exist_ok=True)
+    ranked.to_csv(os.path.join(outdir, f"{name}_{run_date}.csv"), index=False)
+
+    print("  Top 25:")
+    print(ranked.head(25)[["rank", "symbol", "z_avg", "ret_1y", "ret_6m", "action", "flag"]]
+          .to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+    print("  BUY :", [s for s, a in actions.items() if a == "BUY"])
+    print("  SELL:", gone)
+    print("  Flags:", list(ranked.loc[ranked["flag"].notna(), "symbol"]))
+    print(f"  rebalance due: {due}")
+
+    if db:
+        apply = due is not None
+        rows = [{k: clean(v) for k, v in dict(
+            run_date=str(run_date), universe=name, symbol=r.symbol, name=r.name, industry=r.industry,
+            rank=r.rank, ret_1y=r.ret_1y, ret_6m=r.ret_6m, ratio_1y=r.ratio_1y, ratio_6m=r.ratio_6m,
+            z_1y=r.z_1y, z_6m=r.z_6m, z_avg=r.z_avg, last_price=r.last_price,
+            action=r.action if apply else None, flag=r.flag).items()}
+            for r in ranked.itertuples()]
+        db.upsert("momentum_ranks", rows, "run_date,universe,symbol")
+        db.upsert("momentum_runs", [dict(
+            run_date=str(run_date), universe=name, as_of=str(ranked["last_date"].max()),
+            n_constituents=len(cons), n_ranked=len(ranked), rebalance_applied=apply,
+            notes=dict(excluded=[f"{s}: {w}" for s, w in excluded], sells=gone))], "run_date,universe")
+        if apply:
+            db.upsert("momentum_state", [dict(universe=name, holdings=new,
+                      updated_at=dt.datetime.utcnow().isoformat())], "universe")
+
+
+def main():
+    run_date = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
+    db = Supabase(url, key) if url and key else None
+    print(f"Run date {run_date} | {'LIVE (Supabase)' if db else 'DRY RUN (no Supabase)'}")
+    failed = False
+    for name, cfg in UNIVERSES.items():
+        try:
+            run_universe(name, cfg, run_date, db)
+        except Exception as e:
+            failed = True
+            print(f"!! {name} failed: {e}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
