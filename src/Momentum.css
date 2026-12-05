@@ -20,3 +20,8 @@
 .mom-name { color: #94a3b8; font-size: 10px; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mom-badge { font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 99px; white-space: nowrap; }
 .mom-more { margin: 10px auto; display: block; }
+.mom-hist-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.mom-na { color: #94a3b8; }
+.mom-sect { margin: 18px 0 8px; font-size: 13px; font-weight: 600; color: #475569; }
+.mom-table td { white-space: nowrap; }
+.mom-table td:nth-child(2) { white-space: normal; }

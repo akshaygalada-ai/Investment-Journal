@@ -114,6 +114,23 @@ def download_prices(symbols, chunk=80):
     return closes.sort_index()
 
 
+def fetch_benchmark(name):
+    """Latest index level, stored so the app can compare you with the index. Best-effort."""
+    import yfinance as yf
+    tickers = {"midcap150": ["NIFTYMIDCAP150.NS", "^NSEMDCP50"],
+               "smallcap250": ["NIFTYSMLCAP250.NS", "^CNXSC"]}.get(name, [])
+    for t in tickers:
+        try:
+            h = yf.Ticker(t).history(period="10d")["Close"].dropna()
+            if len(h):
+                print(f"  benchmark {t}: {h.iloc[-1]:.2f}")
+                return {"ticker": t, "price": float(h.iloc[-1])}
+        except Exception as e:
+            print(f"  benchmark {t}: {e}")
+    print("  benchmark: not available")
+    return None
+
+
 # ---------------------------------------------------------------- metrics
 def compute_metrics(closes, today=None):
     today = pd.Timestamp(today or dt.date.today())
@@ -257,6 +274,7 @@ def run_universe(name, cfg, run_date, db):
     for s, why in excluded[:15]:
         print(f"    excluded {s}: {why}")
 
+    bench = fetch_benchmark(name)
     due = rebalance_window(cfg["schedule"], run_date)
     prev = db.get_holdings(name) if db else []
     new, actions, gone = update_portfolio(ranked, prev, cfg["portfolio_size"], cfg["buffer_size"])
@@ -286,7 +304,7 @@ def run_universe(name, cfg, run_date, db):
         db.upsert("momentum_runs", [dict(
             run_date=str(run_date), universe=name, as_of=str(ranked["last_date"].max()),
             n_constituents=len(cons), n_ranked=len(ranked), rebalance_applied=apply,
-            notes=dict(excluded=[f"{s}: {w}" for s, w in excluded], sells=gone))], "run_date,universe")
+            notes=dict(excluded=[f"{s}: {w}" for s, w in excluded], sells=gone, benchmark=bench))], "run_date,universe")
         if apply:
             db.upsert("momentum_state", [dict(universe=name, holdings=new,
                       updated_at=dt.datetime.utcnow().isoformat())], "universe")
