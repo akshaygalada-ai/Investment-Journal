@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { supabase } from './supabase';
 import './App.css';
+import './Price.css';
+import { num, buildTrack, noteDelta, headline } from './priceLogic';
 
 const VERDICTS = [
   { value: 'hold', label: 'Hold / Buy', bg: '#DCFCE7', color: '#166534', dot: '#16a34a' },
@@ -35,6 +37,20 @@ function formatDate(d) {
   return `${parseInt(day)} ${months[parseInt(m) - 1]} ${y}`;
 }
 
+const GREEN = '#166534';
+const RED = '#991b1b';
+const rupee = (v) => (v == null ? '–' : '₹' + Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 }));
+
+function Delta({ v, label }) {
+  if (v == null) return null;
+  const up = v >= 0;
+  return (
+    <span className="px-delta" style={{ color: up ? GREEN : RED, background: up ? '#DCFCE7' : '#FEE2E2' }}>
+      {up ? '▲' : '▼'} {up ? '+' : ''}{(v * 100).toFixed(1)}%{label ? ' ' + label : ''}
+    </span>
+  );
+}
+
 function VerdictBadge({ value, small }) {
   const v = VERDICTS.find(x => x.value === value) || VERDICTS[3];
   return (
@@ -46,7 +62,7 @@ function VerdictBadge({ value, small }) {
 }
 
 function EntryForm({ initial, onSave, onCancel, saving }) {
-  const blank = { name: '', date: todayStr(), sector: '', verdict: 'undecided', q1: '', q2: '', q3: '', q4: '', q5: '', q6: '', q7: '', notes: '' };
+  const blank = { name: '', date: todayStr(), sector: '', verdict: 'undecided', price: '', q1: '', q2: '', q3: '', q4: '', q5: '', q6: '', q7: '', notes: '' };
   const [form, setForm] = useState(initial || blank);
   function set(k, v) { setForm(f => ({ ...f, [k]: v })); }
 
@@ -71,6 +87,12 @@ function EntryForm({ initial, onSave, onCancel, saving }) {
           <label>Sector</label>
           <input value={form.sector} onChange={e => set('sector', e.target.value)} placeholder="e.g. Pharma" className="inp" />
         </div>
+      </div>
+
+      <div className="field-group">
+        <label>Price when analysed (₹)</label>
+        <input type="number" inputMode="decimal" step="any" value={form.price == null ? '' : form.price}
+          onChange={e => set('price', e.target.value)} placeholder="Current market price on the day you analysed it" className="inp" />
       </div>
 
       <div className="field-group">
@@ -123,15 +145,18 @@ function EntryForm({ initial, onSave, onCancel, saving }) {
 function NoteForm({ onSave, onCancel }) {
   const [type, setType] = useState('concall');
   const [text, setText] = useState('');
+  const [price, setPrice] = useState('');
   return (
     <div className="note-form">
       <select value={type} onChange={e => setType(e.target.value)} className="inp" style={{ marginBottom: 8 }}>
         {NOTE_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
       </select>
+      <input type="number" inputMode="decimal" step="any" value={price} onChange={e => setPrice(e.target.value)}
+        placeholder="Current market price (₹) at this update" className="inp" style={{ marginBottom: 8 }} />
       <textarea value={text} onChange={e => setText(e.target.value)}
         placeholder="What changed? Is the thesis still intact?" className="inp textarea" rows={4} />
       <div className="form-actions" style={{ marginTop: 8 }}>
-        <button onClick={() => { if (text.trim()) onSave({ date: todayStr(), type, text: text.trim() }); }} className="btn-primary">Save note</button>
+        <button onClick={() => { if (text.trim() || num(price) != null) onSave({ date: todayStr(), type, text: text.trim(), price: num(price) }); }} className="btn-primary">Save note</button>
         <button onClick={onCancel} className="btn-secondary">Cancel</button>
       </div>
     </div>
@@ -143,6 +168,8 @@ function EntryCard({ entry, onEdit, onDelete, onAddNote }) {
   const [noteOpen, setNoteOpen] = useState(false);
   const notes = entry.timeline || [];
   const filled = QUESTIONS.filter(q => entry[q.id] && entry[q.id].trim()).length;
+  const hl = headline(entry);
+  const track = buildTrack(entry);
 
   return (
     <div className="card">
@@ -158,6 +185,13 @@ function EntryCard({ entry, onEdit, onDelete, onAddNote }) {
             {notes.length > 0 && <span className="meta-txt">· {notes.length} update{notes.length > 1 ? 's' : ''}</span>}
             <span className="meta-txt">· {filled}/7 questions</span>
           </div>
+          {hl.analysis != null && (
+            <div className="px-line">
+              {hl.latest != null
+                ? <>{rupee(hl.analysis)} → {rupee(hl.latest)} <Delta v={hl.change} /></>
+                : <>{rupee(hl.analysis)} at analysis</>}
+            </div>
+          )}
         </div>
         <span className="chevron">{open ? '▲' : '▼'}</span>
       </div>
@@ -185,6 +219,28 @@ function EntryCard({ entry, onEdit, onDelete, onAddNote }) {
             )}
           </div>
 
+          {track.length > 0 && (
+            <div className="px-track">
+              <div className="updates-title" style={{ marginBottom: 8 }}>Price track</div>
+              {track.map((p, i) => {
+                const nt = p.kind === 'note' ? (NOTE_TYPES.find(t => t.value === p.type) || NOTE_TYPES[3]) : null;
+                return (
+                  <div key={i} className="px-row">
+                    <div>
+                      <div className="px-what">{p.kind === 'analysis' ? 'At analysis' : nt.label}</div>
+                      <div className="note-date">{formatDate(p.date)}</div>
+                    </div>
+                    <div className="px-price">{rupee(p.price)}</div>
+                    <div className="px-deltas">
+                      <Delta v={p.vsPrev} label="vs last" />
+                      {i > 1 && <Delta v={p.vsStart} label="since start" />}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <div className="updates-section">
             <div className="updates-header">
               <span className="updates-title">Updates</span>
@@ -203,8 +259,10 @@ function EntryCard({ entry, onEdit, onDelete, onAddNote }) {
                   <div className="note-meta">
                     <span className="note-date">{formatDate(n.date)}</span>
                     <span className="note-type-badge" style={{ background: nt.bg, color: nt.color }}>{nt.label}</span>
+                    {num(n.price) != null && <span className="px-chip">{rupee(num(n.price))}</span>}
+                    <Delta v={noteDelta(entry, i)} />
                   </div>
-                  <div className="note-text">{n.text}</div>
+                  {n.text && <div className="note-text">{n.text}</div>}
                 </div>
               );
             })}
@@ -249,6 +307,7 @@ export default function App() {
           name: form.name,
           date: form.date,
           sector: form.sector,
+          price: num(form.price),
           verdict: form.verdict,
           q1: form.q1,
           q2: form.q2,
@@ -263,7 +322,7 @@ export default function App() {
         if (error) { setError('Could not save: ' + error.message); setSaving(false); return; }
         setEntries(prev => prev.map(e => e.id === editing.id ? { ...e, ...updateData } : e));
       } else {
-        const newEntry = { ...form, id: Date.now().toString(), timeline: [], created_at: new Date().toISOString() };
+        const newEntry = { ...form, price: num(form.price), id: Date.now().toString(), timeline: [], created_at: new Date().toISOString() };
         const { error } = await supabase.from('entries').insert([newEntry]);
         if (error) { setError('Could not save: ' + error.message); setSaving(false); return; }
         setEntries(prev => [newEntry, ...prev]);
