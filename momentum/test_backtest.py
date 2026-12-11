@@ -40,6 +40,17 @@ def test_engine_picks_winners():
     eq, to, nex = b.run_engine(sc.R, dord, reb, lambda s: sc.score(s), 5, 5, False, 20)
     assert np.isfinite(eq).any() and eq[-1] > 0 and to > 0
 
+def test_real_universe_configs():
+    """The real settings from momentum.py must work with the backtest (this caught a wrong key name)."""
+    import momentum as m
+    df = synth(n_days=1800)
+    for name, cfg in m.UNIVERSES.items():
+        v = b.variants(cfg)
+        assert v["BASE (current rules)"]["size"] == cfg["portfolio_size"]
+        assert v["BASE (current rules)"]["buffer"] == cfg["buffer_size"]
+        out = b.backtest(df, name, cfg, log=lambda *a: None, n_random=2)
+        assert len(out["df"]) == 13
+
 def test_schedules():
     dates = pd.bdate_range("2020-01-01", "2020-06-30")
     w = b.rebalance_idx(dates, "weekly"); f = b.rebalance_idx(dates, "fortnightly"); mo = b.rebalance_idx(dates, "monthly")
@@ -48,12 +59,31 @@ def test_schedules():
 
 def test_full_backtest_runs():
     df = synth()
-    cfg = dict(size=15, buffer_size=15, schedule="fortnightly")
+    cfg = dict(portfolio_size=15, buffer_size=15, schedule="fortnightly")
     out = b.backtest(df, "synthetic", cfg, log=lambda *a: None, n_random=8)
     txt = b.report("synthetic", out)
     assert "BASE (current rules)" in txt and len(out["df"]) == 13
     # on data built with persistent drifts, momentum should beat random picks
     assert out["rand_pct"] >= 50
+
+def test_nifty_comparison():
+    df = synth()
+    rng = np.random.default_rng(11)
+    nb = pd.DataFrame({"Nifty 50 ETF (NIFTYBEES)": 100 * np.cumprod(1 + rng.normal(0.0004, 0.01, len(df))),
+                       "Nifty 50 index (price only)": 100 * np.cumprod(1 + rng.normal(0.0004, 0.01, len(df)))},
+                      index=df.index)
+    cfg = dict(portfolio_size=15, buffer_size=15, schedule="fortnightly")
+    out = b.backtest(df, "synthetic", cfg, log=lambda *a: None, n_random=3, bench=nb)
+    txt = b.report("synthetic", out)
+    assert "Versus the Nifty 50" in txt and "Verdict for the current rules" in txt and "Year by year" in txt
+    assert "vs_nifty_after_tax" in out["df"].columns
+    # buy-and-hold tax math: doubling money over a few years
+    idx = pd.bdate_range("2016-01-01", periods=800)
+    eq = np.linspace(100, 200, 800)
+    c = b.buy_hold_after_tax_cagr(eq, idx)
+    yrs = (idx[-1] - idx[0]).days / 365.25
+    manual = ((200 / 100 * 100 * 0.997 ** 2) - 0.125 * (200 * 0.997 ** 2 - 100)) / 100
+    assert abs(c - (manual ** (1 / yrs) - 1)) < 1e-9
 
 if __name__ == "__main__":
     for n, f in list(globals().items()):

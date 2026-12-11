@@ -235,7 +235,7 @@ def stats(eq, dates, turnover):
 
 # ------------------------------------------------------------------ variants
 def variants(cfg):
-    size, sched = cfg["size"], cfg["schedule"]
+    size, sched = cfg["portfolio_size"], cfg["schedule"]
     buf = cfg["buffer_size"]
     base = dict(wins=(252, 126), skip=0, raw=False, trend=False, size=size, buffer=buf, sched=sched)
 
@@ -266,7 +266,38 @@ def fmt(x, pct=True):
     return f"{x * 100:.1f}%" if pct else f"{x:.2f}"
 
 
-def backtest(closes, name, cfg, log=print, n_random=N_RANDOM):
+def bench_series(bench, dates, start_idx):
+    out = {}
+    if bench is None:
+        return out
+    for c in bench.columns:
+        x = bench[c].reindex(dates).ffill()
+        if not np.isfinite(x.iloc[start_idx]):
+            continue
+        eq = np.full(len(dates), np.nan)
+        eq[start_idx:] = x.values[start_idx:] / x.values[start_idx] * INIT
+        out[c] = eq
+    return out
+
+
+def buy_hold_after_tax_cagr(eq, dates):
+    """Buy once, sell at the end: 0.3% each side, 12.5% long-term tax on the gain."""
+    e = pd.Series(eq, index=dates).dropna()
+    yrs = (e.index[-1] - e.index[0]).days / 365.25
+    proceeds = e.iloc[-1] / e.iloc[0] * INIT * (1 - COST) ** 2
+    after = proceeds - 0.125 * max(proceeds - INIT, 0)
+    return (after / INIT) ** (1 / yrs) - 1
+
+
+def year_returns(eq, dates):
+    e = pd.Series(eq, index=dates).dropna()
+    last = e.groupby(e.index.year).last()
+    prev = last.shift(1)
+    prev.iloc[0] = e.iloc[0]
+    return last / prev - 1
+
+
+def backtest(closes, name, cfg, log=print, n_random=N_RANDOM, bench=None):
     closes = closes.sort_index()
     closes = closes.loc[:, closes.notna().sum() > 300]
     dates = closes.index
@@ -308,6 +339,14 @@ def backtest(closes, name, cfg, log=print, n_random=N_RANDOM):
     ew_era = [seg_cagr(ew_start, dates, a, b) for _, a, b in ERAS]
     ew_st = stats(ew_start, dates, 0.0)
     log(f"  Strategy start date: {dates[start_idx].date()}")
+    bs = bench_series(bench, dates, start_idx)
+    bnames = list(bs.keys())
+    pb = bnames[0] if bnames else None
+    b_info = {}
+    for bn, beq in bs.items():
+        b_info[bn] = {"cagr": cagr(beq, dates), "after_tax": buy_hold_after_tax_cagr(beq, dates),
+                      "era": [seg_cagr(beq, dates, a, b) for _, a, b in ERAS],
+                      "stats": stats(beq, dates, 0.0)}
 
     for vname, (eq0, eqt, to, nex) in res.items():
         st = stats(eq0, dates, to)
@@ -316,9 +355,15 @@ def backtest(closes, name, cfg, log=print, n_random=N_RANDOM):
         for (_, a, b), ec in zip(ERAS, ew_era):
             sc_ = seg_cagr(eq0, dates, a, b)
             era_ex.append(sc_ - ec if np.isfinite(sc_) and np.isfinite(ec) else np.nan)
-        rows.append({"variant": vname, **st, "cagr_after_tax": c_tax,
-                     "excess_vs_equalweight": st["cagr"] - ew_c,
-                     "era1": era_ex[0], "era2": era_ex[1], "era3": era_ex[2]})
+        row = {"variant": vname, **st, "cagr_after_tax": c_tax,
+               "excess_vs_equalweight": st["cagr"] - ew_c,
+               "era1": era_ex[0], "era2": era_ex[1], "era3": era_ex[2]}
+        if pb:
+            row["vs_nifty_after_tax"] = c_tax - b_info[pb]["after_tax"]
+            for k, ((_, a, b), ne) in enumerate(zip(ERAS, b_info[pb]["era"]), 1):
+                sc_ = seg_cagr(eq0, dates, a, b)
+                row[f"nifty_era{k}"] = sc_ - ne if np.isfinite(sc_) and np.isfinite(ne) else np.nan
+        rows.append(row)
     df = pd.DataFrame(rows)
 
     # random-pick baseline using the BASE schedule / size / buffer
@@ -335,8 +380,16 @@ def backtest(closes, name, cfg, log=print, n_random=N_RANDOM):
     rand = np.array([x for x in rand if np.isfinite(x)])
     base_c = df.loc[df.variant == "BASE (current rules)", "cagr"].iloc[0]
     pct = float((rand < base_c).mean() * 100) if len(rand) else np.nan
+    years = pd.DataFrame({"Strategy BASE": year_returns(res["BASE (current rules)"][0], dates),
+                          "Equal-weight basket": year_returns(ew_start, dates)})
+    for bn, beq in bs.items():
+        years[bn] = year_returns(beq, dates)
+    growth = {"Strategy BASE": res["BASE (current rules)"][1], **{bn: None for bn in bs}}
     return {"df": df, "ew_cagr": ew_c, "ew_stats": ew_st, "ew_era": ew_era,
-            "rand": rand, "rand_pct": pct, "start": dates[start_idx].date()}
+            "rand": rand, "rand_pct": pct, "start": dates[start_idx].date(),
+            "bench": b_info, "primary": pb, "years": years,
+            "base_after_tax_eq": res["BASE (current rules)"][1], "dates": dates,
+            "growth": growth}
 
 
 def report(name, out):
@@ -366,7 +419,52 @@ def report(name, out):
         d_ex = r.excess_vs_equalweight - base.excess_vs_equalweight
         L.append(f"- {r.variant}: {wins}/3 eras better, average {d_ex * 100:+.1f} points a year, "
                  f"after-tax {(r.cagr_after_tax - base.cagr_after_tax) * 100:+.1f} points")
+    L += nifty_section(out, df)
     return "\n".join(L)
+
+
+def nifty_section(out, df):
+    pb = out.get("primary")
+    if not pb:
+        return ["", "No Nifty data was available, so the index comparison is missing."]
+    bi = out["bench"][pb]
+    base = df[df.variant == "BASE (current rules)"].iloc[0]
+    L = ["", f"### Versus the Nifty 50 ({pb}, buy once and hold, after the same costs and 12.5% tax)", "",
+         f"Nifty 50 over the same period: {fmt(bi['cagr'])} a year before tax, {fmt(bi['after_tax'])} after tax, "
+         f"max drawdown {fmt(bi['stats']['maxdd'])}.", ""]
+    for bn, info in out["bench"].items():
+        if bn != pb:
+            L.append(f"(For reference, {bn}: {fmt(info['cagr'])} a year.)")
+    L += ["", "| Rule set | After-tax CAGR | Nifty 50 after tax | Difference a year | Beat Nifty before tax in "
+          + " / ".join(e[0] for e in ERAS) + " | Rs 1 lakh grows to (after tax) | Nifty: Rs 1 lakh grows to |",
+          "|---|---|---|---|---|---|---|"]
+    yrs = (out["dates"][-1] - pd.Timestamp(out["start"])).days / 365.25
+    for _, r in df.iterrows():
+        eras = " / ".join("yes" if np.isfinite(r[f"nifty_era{k}"]) and r[f"nifty_era{k}"] > 0
+                          else ("n/a" if not np.isfinite(r[f"nifty_era{k}"]) else "no") for k in (1, 2, 3))
+        g = 100000 * (1 + r.cagr_after_tax) ** yrs
+        gn = 100000 * (1 + bi["after_tax"]) ** yrs
+        L.append(f"| {r.variant} | {fmt(r.cagr_after_tax)} | {fmt(bi['after_tax'])} | {r.vs_nifty_after_tax * 100:+.1f} pts | "
+                 f"{eras} | Rs {g:,.0f} | Rs {gn:,.0f} |")
+    diff = base.vs_nifty_after_tax
+    won = sum(1 for k in (1, 2, 3) if np.isfinite(base[f"nifty_era{k}"]) and base[f"nifty_era{k}"] > 0)
+    if diff >= 0.03 and won >= 2:
+        verdict = ("PASSES, with caution. The current rules beat the Nifty 50 after tax by a clear margin and in "
+                   f"{won} of 3 periods. Survivorship bias still flatters the result, roughly 2 to 4 points a year "
+                   "(my rough estimate), so treat the real edge as smaller.")
+    elif diff > 0:
+        verdict = ("INCONCLUSIVE, leaning to the index. The rules were ahead of the Nifty 50 after tax, but by less than "
+                   "survivorship bias alone could explain (roughly 2 to 4 points a year). Without a clear edge, the "
+                   "index fund is the safer default.")
+    else:
+        verdict = ("FAILS. The Nifty 50 did at least as well after tax, even though this test is flattered by "
+                   "survivorship bias. On this evidence, just buy the index.")
+    L += ["", f"**Verdict for the current rules ({out['start']} onwards):** {verdict}", "",
+          "### Year by year (pre-tax; first year is partial)", "",
+          "| Year | " + " | ".join(out["years"].columns) + " |", "|---|" + "---|" * len(out["years"].columns)]
+    for y, r in out["years"].iterrows():
+        L.append(f"| {y} | " + " | ".join(fmt(float(v)) for v in r.values) + " |")
+    return L
 
 
 CAVEATS = """# Momentum backtest
@@ -379,14 +477,30 @@ CAVEATS = """# Momentum backtest
 """
 
 
+def load_bench(cache):
+    if os.path.exists(cache):
+        return pd.read_csv(cache, index_col=0, parse_dates=True)
+    import yfinance as yf
+    want = {"NIFTYBEES.NS": "Nifty 50 ETF (NIFTYBEES)", "^NSEI": "Nifty 50 index (price only)"}
+    d = yf.download(list(want), start=START, interval="1d", auto_adjust=True, progress=False)["Close"]
+    d = d.rename(columns=want).dropna(how="all").sort_index()
+    d = d[[c for c in want.values() if c in d.columns and d[c].notna().sum() > 300]]
+    if d.empty:
+        raise RuntimeError("Could not download Nifty 50 data from Yahoo")
+    d.to_csv(cache)
+    return d
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
+    bench = load_bench(os.path.join(OUT, "bt_bench.csv"))
+    print("benchmarks:", list(bench.columns))
     parts = [CAVEATS]
     for name, cfg in m.UNIVERSES.items():
         print(f"\n{name}: fetching constituents")
         cons = m.fetch_constituents(cfg)
         closes = load_prices(list(cons["symbol"]), os.path.join(OUT, f"bt_prices_{name}.csv"))
-        out = backtest(closes, name, cfg)
+        out = backtest(closes, name, cfg, bench=bench)
         out["df"].to_csv(os.path.join(OUT, f"backtest_{name}.csv"), index=False)
         parts.append(report(name, out))
     text = "\n\n".join(parts)
