@@ -142,7 +142,7 @@ class Scorer:
 
 
 # ------------------------------------------------------------------ engine
-def run_engine(R, dord, reb, score_fn, size, buffer, tax, min_valid):
+def run_engine(R, dord, reb, score_fn, size, buffer, tax, min_valid, rand=None):
     n, N = R.shape
     cash = INIT
     idxs = np.array([], dtype=int)
@@ -163,11 +163,17 @@ def run_engine(R, dord, reb, score_fn, size, buffer, tax, min_valid):
             if not started and valid.sum() < min_valid:
                 continue
             started = True
-            order = np.argsort(-np.where(valid, sc, -np.inf))[:int(valid.sum())]
+            if rand is None:
+                order = np.argsort(-np.where(valid, sc, -np.inf))[:int(valid.sum())]
+            else:
+                order = rand[0].permutation(np.flatnonzero(valid))
             rank = np.full(N, 10 ** 9)
             rank[order] = np.arange(1, len(order) + 1)
             if len(idxs):
-                ex = rank[idxs] > buffer
+                if rand is None:
+                    ex = rank[idxs] > buffer
+                else:  # random exits at the strategy's own exit rate, forced out if no longer valid
+                    ex = (~valid[idxs]) | (rand[0].random(len(idxs)) < rand[1])
                 if ex.any():
                     proceeds = vals[ex] * (1 - COST)
                     tx = 0.0
@@ -274,6 +280,9 @@ def bench_series(bench, dates, start_idx):
         x = bench[c].reindex(dates).ffill()
         if not np.isfinite(x.iloc[start_idx]):
             continue
+        r = x.pct_change().fillna(0.0)
+        r = r.where(r.abs() <= 0.25, 0.0)      # drop obvious bad ticks and unadjusted splits
+        x = (1 + r).cumprod() * float(x.dropna().iloc[0])
         eq = np.full(len(dates), np.nan)
         eq[start_idx:] = x.values[start_idx:] / x.values[start_idx] * INIT
         out[c] = eq
@@ -366,16 +375,17 @@ def backtest(closes, name, cfg, log=print, n_random=N_RANDOM, bench=None):
         rows.append(row)
     df = pd.DataFrame(rows)
 
-    # random-pick baseline using the BASE schedule / size / buffer
+    # random picks with the SAME turnover as the BASE rules (no skill, same costs)
     bv = variants(cfg)["BASE (current rules)"]
     reb = rebalance_idx(dates, bv["sched"])
+    n_reb = len([r for r in reb if r >= start_idx])
+    base_nex = res["BASE (current rules)"][3]
+    p_exit = min(0.95, base_nex / max(1, bv["size"] * max(1, n_reb - 1)))
     rng = np.random.default_rng(7)
     rand = []
     for _ in range(n_random):
-        def rfn(s, rng=rng):
-            b = sc.score(s, bv["wins"])
-            return np.where(np.isfinite(b), rng.random(N), np.nan)
-        eq, _, _ = run_engine(sc.R, dord, reb, rfn, bv["size"], bv["buffer"], False, min_valid)
+        eq, _, _ = run_engine(sc.R, dord, reb, lambda s_: sc.score(s_, bv["wins"]), bv["size"], bv["buffer"],
+                              False, min_valid, rand=(rng, p_exit))
         rand.append(cagr(eq, dates))
     rand = np.array([x for x in rand if np.isfinite(x)])
     base_c = df.loc[df.variant == "BASE (current rules)", "cagr"].iloc[0]
@@ -385,7 +395,12 @@ def backtest(closes, name, cfg, log=print, n_random=N_RANDOM, bench=None):
     for bn, beq in bs.items():
         years[bn] = year_returns(beq, dates)
     growth = {"Strategy BASE": res["BASE (current rules)"][1], **{bn: None for bn in bs}}
-    return {"df": df, "ew_cagr": ew_c, "ew_stats": ew_st, "ew_era": ew_era,
+    sector_c = None
+    for bn in bnames:
+        if bn.startswith("Sector index"):
+            sector_c = b_info[bn]["cagr"]
+    bias = (ew_c - sector_c) if sector_c is not None and np.isfinite(sector_c) else None
+    return {"df": df, "ew_cagr": ew_c, "sector_cagr": sector_c, "bias": bias, "ew_cagr_": ew_c, "ew_stats": ew_st, "ew_era": ew_era,
             "rand": rand, "rand_pct": pct, "start": dates[start_idx].date(),
             "bench": b_info, "primary": pb, "years": years,
             "base_after_tax_eq": res["BASE (current rules)"][1], "dates": dates,
@@ -406,7 +421,7 @@ def report(name, out):
                  f"{r.turnover_pa:.1f}x |")
     rd = out["rand"]
     if len(rd):
-        L += ["", f"Random picks (same size and schedule, {len(rd)} runs): median {fmt(float(np.median(rd)))} a year, "
+        L += ["", f"Random picks with the same turnover and costs as BASE ({len(rd)} runs): median {fmt(float(np.median(rd)))} a year, "
               f"5th to 95th percentile {fmt(float(np.percentile(rd, 5)))} to {fmt(float(np.percentile(rd, 95)))}. "
               f"The BASE rules beat {out['rand_pct']:.0f}% of random runs."]
     base = df[df.variant == "BASE (current rules)"].iloc[0]
@@ -448,17 +463,27 @@ def nifty_section(out, df):
                  f"{eras} | Rs {g:,.0f} | Rs {gn:,.0f} |")
     diff = base.vs_nifty_after_tax
     won = sum(1 for k in (1, 2, 3) if np.isfinite(base[f"nifty_era{k}"]) and base[f"nifty_era{k}"] > 0)
-    if diff >= 0.03 and won >= 2:
-        verdict = ("PASSES, with caution. The current rules beat the Nifty 50 after tax by a clear margin and in "
-                   f"{won} of 3 periods. Survivorship bias still flatters the result, roughly 2 to 4 points a year "
-                   "(my rough estimate), so treat the real edge as smaller.")
-    elif diff > 0:
-        verdict = ("INCONCLUSIVE, leaning to the index. The rules were ahead of the Nifty 50 after tax, but by less than "
-                   "survivorship bias alone could explain (roughly 2 to 4 points a year). Without a clear edge, the "
-                   "index fund is the safer default.")
+    bias = out.get("bias")
+    if bias is not None:
+        haircut, why = bias, (f"The equal-weight basket of today's index members returned {fmt(out['ew_cagr'])} a year, but the "
+                              f"real sector index returned {fmt(out['sector_cagr'])}. That {bias * 100:.1f}-point gap is a measure of survivorship bias, "
+                              "and I subtract all of it from the strategy.")
     else:
-        verdict = ("FAILS. The Nifty 50 did at least as well after tax, even though this test is flattered by "
-                   "survivorship bias. On this evidence, just buy the index.")
+        haircut, why = 0.06, ("The real sector index could not be downloaded, so I subtract an assumed 6 points a year for survivorship bias.")
+    adj = diff - haircut
+    L += ["", f"**Survivorship check:** {why}", "",
+          f"Current rules after tax: {fmt(base.cagr_after_tax)} a year. After removing that bias: about "
+          f"{fmt(base.cagr_after_tax - haircut)}, against {fmt(bi['after_tax'])} for the Nifty 50. "
+          f"Edge over the Nifty 50 after the haircut: {adj * 100:+.1f} points a year."]
+    if adj >= 0.03 and won >= 2:
+        verdict = ("PASSES, with caution. Even after removing the survivorship gap, the current rules are ahead of the "
+                   f"Nifty 50 after tax, and ahead in {won} of 3 periods. The haircut is a rough correction, so the real edge could still be smaller.")
+    elif adj > 0:
+        verdict = ("INCONCLUSIVE, leaning to the index. After the survivorship haircut the edge over the Nifty 50 is under 3 points a year, "
+                   "which is within the error of this test. Without a clear edge, the index fund is the safer default.")
+    else:
+        verdict = ("FAILS. After removing the survivorship gap, the Nifty 50 did at least as well after tax. "
+                   "On this evidence, just buy the index.")
     L += ["", f"**Verdict for the current rules ({out['start']} onwards):** {verdict}", "",
           "### Year by year (pre-tax; first year is partial)", "",
           "| Year | " + " | ".join(out["years"].columns) + " |", "|---|" + "---|" * len(out["years"].columns)]
@@ -491,6 +516,28 @@ def load_bench(cache):
     return d
 
 
+SECTOR_TICKERS = {"midcap150": "NIFTYMIDCAP150.NS", "smallcap250": "NIFTYSMLCAP250.NS"}
+
+
+def load_sector_index(name, cache):
+    """Real index level for the same universe, used to measure survivorship bias. Best effort."""
+    if os.path.exists(cache):
+        return pd.read_csv(cache, index_col=0, parse_dates=True).iloc[:, 0]
+    import yfinance as yf
+    try:
+        h = yf.Ticker(SECTOR_TICKERS[name]).history(start=START, auto_adjust=True)["Close"].dropna()
+    except Exception as e:  # noqa: BLE001
+        print(f"  sector index {name}: {e}")
+        return None
+    if len(h) < 300:
+        print(f"  sector index {name}: only {len(h)} rows, ignoring")
+        return None
+    h.index = h.index.tz_localize(None).normalize()
+    h.to_csv(cache)
+    print(f"  sector index {name}: {len(h)} days from {h.index[0].date()}")
+    return h
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     bench = load_bench(os.path.join(OUT, "bt_bench.csv"))
@@ -500,7 +547,11 @@ def main():
         print(f"\n{name}: fetching constituents")
         cons = m.fetch_constituents(cfg)
         closes = load_prices(list(cons["symbol"]), os.path.join(OUT, f"bt_prices_{name}.csv"))
-        out = backtest(closes, name, cfg, bench=bench)
+        sec = load_sector_index(name, os.path.join(OUT, f"bt_sector_{name}.csv"))
+        b2 = bench.copy()
+        if sec is not None:
+            b2["Sector index (actual)"] = sec.reindex(b2.index).ffill()
+        out = backtest(closes, name, cfg, bench=b2)
         out["df"].to_csv(os.path.join(OUT, f"backtest_{name}.csv"), index=False)
         parts.append(report(name, out))
     text = "\n\n".join(parts)

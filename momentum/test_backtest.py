@@ -76,6 +76,11 @@ def test_nifty_comparison():
     out = b.backtest(df, "synthetic", cfg, log=lambda *a: None, n_random=3, bench=nb)
     txt = b.report("synthetic", out)
     assert "Versus the Nifty 50" in txt and "Verdict for the current rules" in txt and "Year by year" in txt
+    assert "Survivorship check" in txt and "assumed 6 points" in txt
+    # with a sector index supplied, the bias is measured
+    nb2 = nb.copy(); nb2["Sector index (actual)"] = 100 * np.cumprod(1 + rng.normal(0.0003, 0.012, len(df)))
+    out2 = b.backtest(df, "synthetic", cfg, log=lambda *a: None, n_random=2, bench=nb2)
+    assert out2["bias"] is not None and "measure of survivorship bias" in b.report("s", out2)
     assert "vs_nifty_after_tax" in out["df"].columns
     # buy-and-hold tax math: doubling money over a few years
     idx = pd.bdate_range("2016-01-01", periods=800)
@@ -84,6 +89,17 @@ def test_nifty_comparison():
     yrs = (idx[-1] - idx[0]).days / 365.25
     manual = ((200 / 100 * 100 * 0.997 ** 2) - 0.125 * (200 * 0.997 ** 2 - 100)) / 100
     assert abs(c - (manual ** (1 / yrs) - 1)) < 1e-9
+
+def test_bad_tick_cleaned_and_random_is_fair():
+    df = synth(n_days=1500)
+    nb = pd.DataFrame({"Nifty 50 ETF (NIFTYBEES)": 100 * np.cumprod(1 + np.full(len(df), 0.0004))}, index=df.index)
+    nb.iloc[700, 0] = nb.iloc[700, 0] / 10   # one bad print, 90% down for a day
+    cfg = dict(portfolio_size=15, buffer_size=15, schedule="weekly")
+    out = b.backtest(df, "synthetic", cfg, log=lambda *a: None, n_random=6, bench=nb)
+    dd = out["bench"]["Nifty 50 ETF (NIFTYBEES)"]["stats"]["maxdd"]
+    assert dd > -0.05, dd                     # the glitch is gone
+    # random picks with the same turnover should land near the basket, not far below it
+    assert out["rand"].mean() > out["ew_cagr"] - 0.08, (out["rand"].mean(), out["ew_cagr"])
 
 if __name__ == "__main__":
     for n, f in list(globals().items()):
