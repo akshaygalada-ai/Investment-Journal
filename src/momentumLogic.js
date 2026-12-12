@@ -151,8 +151,24 @@ export function myPortfolio(held, buys, nifty) {
     const bp = Number(b.buy_price);
     const qty = b.qty == null || b.qty === '' ? null : Number(b.qty);
     const myRet = h.price && bp ? h.price / bp - 1 : null;
-    const nb = niftyAt(nifty, b.buy_date);
-    const niftyRet = nb && last && nb.close ? last.close / nb.close - 1 : null;
+    let niftyRet = null;
+    if (b.lots && b.lots.length && last) {
+      // several buys: what the same money would have made in the Nifty, weighted by amount bought
+      let w = 0;
+      let acc = 0;
+      let ok = true;
+      b.lots.forEach(l => {
+        const n = niftyAt(nifty, l.date);
+        if (!n || !n.close) { ok = false; return; }
+        const c = l.qty * l.price;
+        w += c;
+        acc += c * (last.close / n.close);
+      });
+      niftyRet = ok && w ? acc / w - 1 : null;
+    } else {
+      const nb = niftyAt(nifty, b.buy_date);
+      niftyRet = nb && last && nb.close ? last.close / nb.close - 1 : null;
+    }
     const row = {
       buy: bp, qty, date: b.buy_date, myRet, niftyRet,
       excess: myRet != null && niftyRet != null ? myRet - niftyRet : null,
@@ -179,4 +195,158 @@ export function myPortfolio(held, buys, nifty) {
     value: moneyWeighted ? list.reduce((s, r) => s + (r.value || 0), 0) : null,
     niftyDate: last ? last.price_date : null,
   };
+}
+
+
+// ---- your trades: average-cost positions and realised profit/loss ----
+export function ledger(txns) {
+  const bySym = {};
+  const order = (a, b) => {
+    if (a.txn_date !== b.txn_date) return a.txn_date < b.txn_date ? -1 : 1;
+    const sa = a.side === 'BUY' ? 0 : 1;
+    const sb = b.side === 'BUY' ? 0 : 1;
+    return sa !== sb ? sa - sb : (a.id || 0) - (b.id || 0);
+  };
+  [...(txns || [])].sort(order).forEach(t => { (bySym[t.symbol] = bySym[t.symbol] || []).push(t); });
+  const pos = {};
+  const realised = [];
+  const hasQty = t => t.qty != null && t.qty !== '' && Number(t.qty) > 0;
+  Object.keys(bySym).forEach(sym => {
+    const list = bySym[sym];
+    const P = {
+      symbol: sym, qty: 0, cost: 0, avg: null, entryAvg: null, firstDate: null, lots: [],
+      buyQty: 0, buyCost: 0, soldQty: 0, soldValue: 0, soldCost: 0, realised: 0,
+      qtyKnown: !list.some(t => t.side === 'BUY' && !hasQty(t)), oversold: false, txns: list,
+    };
+    if (!P.qtyKnown) {
+      // an older buy was saved without a quantity: show a simple average, no sells or P&L
+      const buys = list.filter(t => t.side === 'BUY');
+      P.qty = null;
+      P.avg = buys.reduce((a, t) => a + Number(t.price), 0) / buys.length;
+      P.entryAvg = P.avg;
+      P.firstDate = buys[0].txn_date;
+      P.lots = buys.map(t => ({ price: Number(t.price), qty: 1, date: t.txn_date }));
+      pos[sym] = P;
+      return;
+    }
+    list.forEach(t => {
+      const p = Number(t.price);
+      const q = Number(t.qty);
+      if (t.side === 'BUY') {
+        if (!P.firstDate) P.firstDate = t.txn_date;
+        P.qty += q;
+        P.cost += q * p;
+        P.buyQty += q;
+        P.buyCost += q * p;
+        P.lots.push({ price: p, qty: q, date: t.txn_date });
+      } else {
+        const avg = P.qty > 1e-9 ? P.cost / P.qty : p;
+        const s = Math.min(q, P.qty);
+        if (q > P.qty + 1e-9) P.oversold = true;
+        P.realised += s * (p - avg);
+        P.soldQty += s;
+        P.soldValue += s * p;
+        P.soldCost += s * avg;
+        P.cost -= s * avg;
+        P.qty -= s;
+        if (P.qty < 1e-9) { P.qty = 0; P.cost = 0; }
+      }
+    });
+    P.avg = P.qty > 0 ? P.cost / P.qty : null;
+    P.entryAvg = P.buyQty ? P.buyCost / P.buyQty : null;
+    pos[sym] = P;
+    if (P.soldQty > 0) {
+      realised.push({
+        symbol: sym, soldQty: P.soldQty, avgBuy: P.soldCost / P.soldQty, avgSell: P.soldValue / P.soldQty,
+        pnl: P.realised, pct: P.soldCost ? P.realised / P.soldCost : null, left: P.qty, soldCost: P.soldCost,
+      });
+    }
+  });
+  realised.sort((a, b) => (a.symbol < b.symbol ? -1 : 1));
+  const total = realised.reduce((a, r) => a + r.pnl, 0);
+  const cost = realised.reduce((a, r) => a + r.soldCost, 0);
+  return { pos, realised, realisedTotal: total, realisedPct: cost ? total / cost : null, soldCostTotal: cost };
+}
+
+// positions still open, in the shape myPortfolio expects
+export function openAsBuys(led) {
+  return Object.values(led.pos).filter(p => p.qty == null || p.qty > 0).map(p => ({
+    symbol: p.symbol, buy_price: p.avg, qty: p.qty, buy_date: p.firstDate, lots: p.lots,
+  }));
+}
+
+
+// ---- several demat accounts (self, family): one ledger per account, or all of them combined ----
+export const DEFAULT_ACCOUNT = 'Self';
+
+export function ledgersByAccount(txns) {
+  const g = {};
+  (txns || []).forEach(t => { const a = t.account || DEFAULT_ACCOUNT; (g[a] = g[a] || []).push(t); });
+  const out = {};
+  Object.keys(g).forEach(a => { out[a] = ledger(g[a]); });
+  return out;
+}
+
+// combined view: quantities and costs add up, so the average price is the true blended one;
+// realised profit/loss is the sum of each account's own, never recomputed on blended prices
+export function mergeLedgers(list) {
+  const pos = {};
+  list.forEach(L => {
+    Object.values(L.pos).forEach(p => {
+      const m = pos[p.symbol] || (pos[p.symbol] = {
+        symbol: p.symbol, qty: 0, cost: 0, avg: null, entryAvg: null, firstDate: null, lots: [],
+        buyQty: 0, buyCost: 0, soldQty: 0, soldValue: 0, soldCost: 0, realised: 0,
+        qtyKnown: true, oversold: false, txns: [],
+      });
+      if (p.qty == null) m.qtyKnown = false; else m.qty += p.qty;
+      m.cost += p.cost; m.buyQty += p.buyQty; m.buyCost += p.buyCost;
+      m.soldQty += p.soldQty; m.soldValue += p.soldValue; m.soldCost += p.soldCost; m.realised += p.realised;
+      m.lots = m.lots.concat(p.lots);
+      m.txns = m.txns.concat(p.txns);
+      m.oversold = m.oversold || p.oversold;
+      if (p.firstDate && (!m.firstDate || p.firstDate < m.firstDate)) m.firstDate = p.firstDate;
+    });
+  });
+  const realised = [];
+  Object.values(pos).forEach(m => {
+    m.txns.sort((a, b) => (a.txn_date === b.txn_date ? (a.id || 0) - (b.id || 0) : a.txn_date < b.txn_date ? -1 : 1));
+    if (!m.qtyKnown) {
+      m.qty = null;
+      const w = m.lots.reduce((a, l) => a + l.qty, 0);
+      m.avg = w ? m.lots.reduce((a, l) => a + l.qty * l.price, 0) / w : null;
+      m.entryAvg = m.avg;
+    } else {
+      m.avg = m.qty > 0 ? m.cost / m.qty : null;
+      m.entryAvg = m.buyQty ? m.buyCost / m.buyQty : null;
+    }
+    if (m.soldQty > 0) {
+      realised.push({
+        symbol: m.symbol, soldQty: m.soldQty, avgBuy: m.soldCost / m.soldQty, avgSell: m.soldValue / m.soldQty,
+        pnl: m.realised, pct: m.soldCost ? m.realised / m.soldCost : null, left: m.qty, soldCost: m.soldCost,
+      });
+    }
+  });
+  realised.sort((a, b) => (a.symbol < b.symbol ? -1 : 1));
+  const total = realised.reduce((a, r) => a + r.pnl, 0);
+  const cost = realised.reduce((a, r) => a + r.soldCost, 0);
+  return { pos, realised, realisedTotal: total, realisedPct: cost ? total / cost : null, soldCostTotal: cost };
+}
+
+export function ledgerView(byAcct, account) {
+  if (account === 'All') return mergeLedgers(Object.values(byAcct));
+  return byAcct[account] || ledger([]);
+}
+
+// per-account summary for the combined view; prices is {symbol: last price}
+export function accountSummary(byAcct, prices) {
+  return Object.keys(byAcct).sort().map(a => {
+    const L = byAcct[a];
+    let cost = 0;
+    let value = 0;
+    let priced = 0;
+    Object.values(L.pos).forEach(p => {
+      if (p.qty > 0 && prices[p.symbol]) { cost += p.cost; value += p.qty * prices[p.symbol]; priced += 1; }
+    });
+    return { account: a, cost, value, priced, unrealisedPct: cost ? value / cost - 1 : null, realised: L.realisedTotal };
+  });
 }

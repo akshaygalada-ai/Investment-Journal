@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { supabase } from './supabase';
-import { derive, flagInfo, matchJournal, myPortfolio } from './momentumLogic';
+import { derive, flagInfo, matchJournal, myPortfolio, openAsBuys, ledgersByAccount, ledgerView, accountSummary, DEFAULT_ACCOUNT } from './momentumLogic';
 
 const UNIVERSES = {
   midcap150: { label: 'Midcap 150', size: 15, buffer: 22, rule: 'Top 15 · rebalance on the 1st of each month · hold until rank 22',
@@ -23,6 +23,38 @@ const STATUS_STYLE = {
   EXIT: { bg: '#FEE2E2', color: RED, label: 'Exit' },
   REMOVED: { bg: '#FEE2E2', color: RED, label: 'Removed' },
 };
+
+const inr = (v) => (v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN'));
+
+function TxnForm({ side, form, setForm, saving, err, onSave, onCancel, left, accounts }) {
+  return (
+    <div className="mom-buy-form">
+      <div className="mom-buy-line"><b>{side === 'SELL' ? 'Record a sale' : 'Add a purchase'}</b>
+        {side === 'SELL' && left != null ? ` (you hold ${left})` : ''}</div>
+      <label>Account
+        <select value={form.account} onChange={e => setForm({ ...form, account: e.target.value })}>
+          {accounts.map(a => <option key={a} value={a}>{a}</option>)}
+          <option value="__new__">+ New account...</option>
+        </select>
+      </label>
+      {form.account === '__new__' && (
+        <label>Account name (e.g. Mother)<input type="text" maxLength={40} value={form.newAccount || ''}
+          onChange={e => setForm({ ...form, newAccount: e.target.value })} /></label>
+      )}
+      <label>{side === 'SELL' ? 'Price sold at' : 'Price paid'}<input type="number" inputMode="decimal" step="any" value={form.price}
+        onChange={e => setForm({ ...form, price: e.target.value })} /></label>
+      <label>Quantity<input type="number" inputMode="decimal" step="any" value={form.qty}
+        onChange={e => setForm({ ...form, qty: e.target.value })} /></label>
+      <label>Date<input type="date" value={form.date}
+        onChange={e => setForm({ ...form, date: e.target.value })} /></label>
+      {err && <div className="mom-buy-err">{err}</div>}
+      <div className="mom-buy-actions">
+        <button className="btn-sm" disabled={saving} onClick={onSave}>{saving ? 'Saving...' : 'Save'}</button>
+        <button className="btn-sm" disabled={saving} onClick={onCancel}>Cancel</button>
+      </div>
+    </div>
+  );
+}
 
 function Chg({ v, d = 1 }) {
   if (v == null || Number.isNaN(v)) return <span className="mom-na">–</span>;
@@ -143,8 +175,11 @@ export default function Momentum() {
   const [error, setError] = useState('');
   const [showAll, setShowAll] = useState(false);
   const [entries, setEntries] = useState([]);
-  const [editing, setEditing] = useState(null);
-  const [form, setForm] = useState({ price: '', qty: '', date: '' });
+  const [editing, setEditing] = useState(null); // { symbol, side }
+  const [showTrades, setShowTrades] = useState(null);
+  const [acct, setAcct] = useState('All');
+  const [allAccounts, setAllAccounts] = useState([]);
+  const [form, setForm] = useState({ price: '', qty: '', date: '', account: DEFAULT_ACCOUNT, newAccount: '' });
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState('');
   const [rules, setRules] = useState('new');
@@ -187,10 +222,13 @@ export default function Momentum() {
         }
         const holdings = (stateQ.data && stateQ.data[0] && stateQ.data[0].holdings) || [];
         // your own buys and the Nifty 50 history; if the tables are not created yet, carry on without them
-        const buysQ = await supabase.from('momentum_buys').select('*').eq('universe', uni);
+        const buysQ = await supabase.from('momentum_txns').select('*').eq('universe', uni)
+          .order('txn_date', { ascending: true }).order('id', { ascending: true }).limit(2000);
         const niftyQ = await supabase.from('index_prices').select('price_date,close')
           .eq('symbol', 'NIFTY50').order('price_date', { ascending: true }).limit(1500);
         // the original-rules comparison portfolio (tolerates the table not existing yet)
+        const acQ = await supabase.from('momentum_txns').select('account').limit(5000);
+        if (alive && !acQ.error) setAllAccounts([...new Set((acQ.data || []).map(r => r.account || DEFAULT_ACCOUNT))].sort());
         const shS = await supabase.from('momentum_state').select('holdings').eq('universe', `${uni}_orig`);
         const shT = await supabase.from('momentum_shadow_trades')
           .select('run_date,symbol,name,rank,action,last_price').eq('universe', uni)
@@ -202,7 +240,7 @@ export default function Momentum() {
             origOk,
             origHoldings: origOk && shS.data && shS.data[0] ? shS.data[0].holdings || [] : [],
             origTrades: origOk ? (shT.data || []) : [],
-            buys: buysQ.error ? [] : (buysQ.data || []), nifty: niftyQ.error ? [] : (niftyQ.data || []),
+            txns: buysQ.error ? [] : (buysQ.data || []), nifty: niftyQ.error ? [] : (niftyQ.data || []),
             buysMissing: !!buysQ.error,
           });
         }
@@ -215,12 +253,19 @@ export default function Momentum() {
     return () => { alive = false; };
   }, [uni]);
 
+  // your trades: average-cost positions and realised profit/loss
+  const byAcct = useMemo(() => ledgersByAccount((data && data.txns) || []), [data]);
+  const accounts = useMemo(() => [...new Set([...allAccounts, ...Object.keys(byAcct)])].sort(), [allAccounts, byAcct]);
+  const accountsForForm = accounts.length ? accounts : [DEFAULT_ACCOUNT];
+  const led = useMemo(() => ledgerView(byAcct, acct), [byAcct, acct]);
   // your own buys stand in as the entry for stocks the model has no entry record for
   const fallback = useMemo(() => {
     const f = {};
-    ((data && data.buys) || []).forEach(b => { f[b.symbol] = { price: Number(b.buy_price), date: b.buy_date }; });
+    Object.values(led.pos).forEach(p => {
+      if ((p.qty == null || p.qty > 0) && p.entryAvg) f[p.symbol] = { price: p.entryAvg, date: p.firstDate };
+    });
     return f;
-  }, [data]);
+  }, [led]);
   const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg, fallback }) : null), [data, cfg, fallback]);
   // the same ranking viewed under the original rules (own holdings, own trades, own exit rank)
   const dOrig = useMemo(() => (data && data.runs.length && data.origOk && data.origHoldings.length
@@ -230,40 +275,69 @@ export default function Momentum() {
   const dv = isOrig ? dOrig : d;
   const heldSet = new Set(data ? data.holdings : []);
   const mine = useMemo(
-    () => (d && data ? myPortfolio(d.held, data.buys || [], data.nifty || []) : null), [d, data]);
+    () => (d && data ? myPortfolio(d.held, openAsBuys(led), data.nifty || []) : null), [d, data, led]);
   const mineV = isOrig ? null : mine;
 
-  const openEdit = (h) => {
-    const b = (data.buys || []).find(x => x.symbol === h.symbol);
+  const today = () => new Date().toISOString().slice(0, 10);
+  const openTxn = (symbol, side, livePrice) => {
+    const holders = accountsForForm.filter(a => byAcct[a] && byAcct[a].pos[symbol] && byAcct[a].pos[symbol].qty > 0);
+    let account = acct !== 'All' ? acct : (holders[0] || accountsForForm[0]);
+    if (side === 'SELL' && acct === 'All' && holders.length) account = holders[0];
+    const p = byAcct[account] && byAcct[account].pos[symbol];
     setForm({
-      price: b ? String(b.buy_price) : '',
-      qty: b && b.qty != null ? String(b.qty) : '',
-      date: (b && b.buy_date) || h.entry_date || new Date().toISOString().slice(0, 10),
+      price: livePrice ? String(Math.round(livePrice * 100) / 100) : '',
+      qty: side === 'SELL' && p && p.qty ? String(p.qty) : '',
+      date: today(),
+      account,
+      newAccount: '',
     });
     setSaveErr('');
-    setEditing(h.symbol);
+    setEditing({ symbol, side });
   };
-  const saveBuy = async (symbol) => {
+  const leftFor = (symbol) => {
+    const p = byAcct[form.account] && byAcct[form.account].pos[symbol];
+    return p ? p.qty : 0;
+  };
+  const saveTxn = async () => {
+    const { symbol, side } = editing;
     const p = parseFloat(form.price);
-    const q = form.qty === '' ? null : parseFloat(form.qty);
-    if (!(p > 0)) { setSaveErr('Enter the price you paid per share.'); return; }
-    if (q != null && !(q > 0)) { setSaveErr('Quantity must be a positive number, or leave it empty.'); return; }
+    const q = parseFloat(form.qty);
+    const account = form.account === '__new__' ? (form.newAccount || '').trim() : form.account;
+    if (!account) { setSaveErr('Enter the account name.'); return; }
+    const have = byAcct[account] && byAcct[account].pos[symbol];
+    if (!(p > 0)) { setSaveErr('Enter the price per share.'); return; }
+    if (!(q > 0)) { setSaveErr('Enter the quantity.'); return; }
+    if (!form.date) { setSaveErr('Pick the date.'); return; }
+    if (have && have.qty == null) { setSaveErr('An older buy of this stock has no quantity. Delete it under "trades" and add it again with the quantity.'); return; }
+    if (side === 'SELL' && (!have || q > have.qty + 1e-9)) { setSaveErr(`${account} holds ${have ? have.qty : 0} shares of this stock; you cannot sell more.`); return; }
     setSaving(true);
     setSaveErr('');
-    const row = { universe: uni, symbol, buy_price: p, qty: q, buy_date: form.date || null, updated_at: new Date().toISOString() };
-    const r = await supabase.from('momentum_buys').upsert(row, { onConflict: 'universe,symbol' });
+    const row = { universe: uni, symbol, side, price: p, qty: q, txn_date: form.date, account };
+    const r = await supabase.from('momentum_txns').insert(row).select();
     setSaving(false);
     if (r.error) { setSaveErr(r.error.message); return; }
-    setData(prev => ({ ...prev, buys: [...(prev.buys || []).filter(b => b.symbol !== symbol), row] }));
+    setData(prev => ({ ...prev, txns: [...(prev.txns || []), ...(r.data || [row])] }));
+    setAllAccounts(prev => (prev.includes(account) ? prev : [...prev, account].sort()));
     setEditing(null);
   };
-  const removeBuy = async (symbol) => {
+  const renameAccount = async (oldName) => {
+    const nn = (window.prompt(`New name for "${oldName}" (applies to all its trades):`, oldName) || '').trim();
+    if (!nn || nn === oldName) return;
     setSaving(true);
-    const r = await supabase.from('momentum_buys').delete().eq('universe', uni).eq('symbol', symbol);
+    const r = await supabase.from('momentum_txns').update({ account: nn }).eq('account', oldName);
     setSaving(false);
     if (r.error) { setSaveErr(r.error.message); return; }
-    setData(prev => ({ ...prev, buys: (prev.buys || []).filter(b => b.symbol !== symbol) }));
-    setEditing(null);
+    setData(prev => ({ ...prev, txns: (prev.txns || []).map(t => ((t.account || DEFAULT_ACCOUNT) === oldName ? { ...t, account: nn } : t)) }));
+    setAllAccounts(prev => [...new Set(prev.map(a => (a === oldName ? nn : a)))].sort());
+    setAcct(nn);
+  };
+  const deleteTxn = async (id) => {
+    if (!window.confirm('Delete this trade?')) return;
+    setSaving(true);
+    const r = await supabase.from('momentum_txns').delete().eq('id', id);
+    setSaving(false);
+    if (r.error) { setSaveErr(r.error.message); return; }
+    setData(prev => ({ ...prev, txns: (prev.txns || []).filter(t => t.id !== id) }));
   };
 
   let table = [];
@@ -303,6 +377,17 @@ export default function Momentum() {
               className={`filter-btn ${rules === k ? 'active' : ''}`}
               style={rules === k ? { background: '#f1f5f9', color: '#0f172a', borderColor: '#0f172a' } : {}}>{l}</button>
           ))}
+        </div>
+      )}
+      {view === 'portfolio' && rules === 'new' && accounts.length > 0 && (
+        <div className="filter-row">
+          {['All', ...accounts].map(a => (
+            <button key={a} onClick={() => { setAcct(a); setEditing(null); }}
+              className={`filter-btn ${acct === a ? 'active' : ''}`}
+              style={acct === a ? { background: '#f1f5f9', color: '#0f172a', borderColor: '#0f172a' } : {}}>
+              {a === 'All' ? 'All accounts' : a}</button>
+          ))}
+          {acct !== 'All' && <button className="mom-link" disabled={saving} onClick={() => renameAccount(acct)}>rename</button>}
         </div>
       )}
       {view !== 'week' && rules === 'orig' && (
@@ -422,7 +507,7 @@ export default function Momentum() {
               {mineV.nCompared < mineV.n && ` Nifty comparison covers ${mineV.nCompared} of ${mineV.n} (needs Nifty history from your buy date).`}
             </div>
           )}
-          {data.buysMissing && <div className="error-msg">Your-buys tables are not created yet. Run the SQL step first.</div>}
+          {data.buysMissing && <div className="error-msg">The trades table is not created yet. Run the new SQL step first.</div>}
 
           {dv.held.length === 0 ? (
             <div className="loading">
@@ -446,30 +531,40 @@ export default function Momentum() {
                           <div className="mom-name">{h.name}</div>
                           <Notes flag={h.flag} traded={h.traded} />
                           <JournalTag entry={matchJournal(entries, h.name)} showEmpty />
-                          {editing === h.symbol ? (
-                            <div className="mom-buy-form">
-                              <label>Price paid<input type="number" inputMode="decimal" step="any" value={form.price}
-                                onChange={e => setForm({ ...form, price: e.target.value })} /></label>
-                              <label>Quantity<input type="number" inputMode="decimal" step="any" value={form.qty}
-                                onChange={e => setForm({ ...form, qty: e.target.value })} /></label>
-                              <label>Date bought<input type="date" value={form.date}
-                                onChange={e => setForm({ ...form, date: e.target.value })} /></label>
-                              {saveErr && <div className="mom-buy-err">{saveErr}</div>}
-                              <div className="mom-buy-actions">
-                                <button className="btn-sm" disabled={saving} onClick={() => saveBuy(h.symbol)}>{saving ? 'Saving...' : 'Save'}</button>
-                                <button className="btn-sm" disabled={saving} onClick={() => setEditing(null)}>Cancel</button>
-                                {mineV && mineV.rows[h.symbol] && <button className="btn-sm" disabled={saving} onClick={() => removeBuy(h.symbol)}>Remove</button>}
-                              </div>
-                            </div>
-                          ) : mineV && mineV.rows[h.symbol] ? (
+                          {isOrig ? null : editing && editing.symbol === h.symbol ? (
+                            <TxnForm side={editing.side} form={form} setForm={setForm} saving={saving} err={saveErr}
+                              left={leftFor(h.symbol)} accounts={accountsForForm}
+                              onSave={saveTxn} onCancel={() => setEditing(null)} />
+                          ) : led.pos[h.symbol] ? (
                             <div className="mom-buy-line">
-                              Your buy ₹{price(mineV.rows[h.symbol].buy)}{mineV.rows[h.symbol].qty != null ? ` × ${mineV.rows[h.symbol].qty}` : ''}
-                              {mineV.rows[h.symbol].date ? ` · ${mineV.rows[h.symbol].date}` : ''}<br />
-                              <Chg v={mineV.rows[h.symbol].myRet} d={1} /> vs Nifty <Chg v={mineV.rows[h.symbol].niftyRet} d={1} />
-                              {' '}<button className="mom-link" onClick={() => openEdit(h)}>edit</button>
+                              {led.pos[h.symbol].qty === 0 ? (
+                                <>Sold all · realised <b>{inr(led.pos[h.symbol].realised)}</b>
+                                  {led.pos[h.symbol].soldCost ? <> (<Chg v={led.pos[h.symbol].realised / led.pos[h.symbol].soldCost} d={1} />)</> : null}</>
+                              ) : (
+                                <>Avg buy ₹{price(led.pos[h.symbol].avg)}{led.pos[h.symbol].qty != null ? ` × ${led.pos[h.symbol].qty}` : ''}
+                                  {led.pos[h.symbol].firstDate ? ` · since ${led.pos[h.symbol].firstDate}` : ''}<br />
+                                  {mineV && mineV.rows[h.symbol] && (<><Chg v={mineV.rows[h.symbol].myRet} d={1} /> vs Nifty <Chg v={mineV.rows[h.symbol].niftyRet} d={1} /></>)}</>
+                              )}
+                              {led.pos[h.symbol].soldQty > 0 && led.pos[h.symbol].qty !== 0 && <><br />Realised so far <b>{inr(led.pos[h.symbol].realised)}</b></>}
+                              <br />
+                              <button className="mom-link" onClick={() => openTxn(h.symbol, 'BUY', h.price)}>add more</button>{' · '}
+                              {led.pos[h.symbol].qty !== 0 && <><button className="mom-link" onClick={() => openTxn(h.symbol, 'SELL', h.price)}>sell</button>{' · '}</>}
+                              <button className="mom-link" onClick={() => setShowTrades(showTrades === h.symbol ? null : h.symbol)}>
+                                trades ({led.pos[h.symbol].txns.length})</button>
+                              {showTrades === h.symbol && (
+                                <div className="mom-trades">
+                                  {led.pos[h.symbol].txns.map(t => (
+                                    <div key={t.id}>
+                                      {t.side} {t.qty == null ? '?' : t.qty} @ ₹{price(Number(t.price))} · {t.txn_date} · {t.account || DEFAULT_ACCOUNT}{' '}
+                                      <button className="mom-link" disabled={saving} onClick={() => deleteTxn(t.id)}>delete</button>
+                                    </div>
+                                  ))}
+                                  {saveErr && <div className="mom-buy-err">{saveErr}</div>}
+                                </div>
+                              )}
                             </div>
-                          ) : isOrig ? null : (
-                            <button className="mom-link" onClick={() => openEdit(h)}>+ add my buy price</button>
+                          ) : (
+                            <button className="mom-link" onClick={() => openTxn(h.symbol, 'BUY', h.price)}>+ add my buy</button>
                           )}
                         </td>
                         <td>{price(h.entry)}</td>
@@ -487,6 +582,77 @@ export default function Momentum() {
           )}
 
           <div className="mom-block-title mom-sect">Exited stocks</div>
+          {!isOrig && !data.buysMissing && (() => {
+            const heldSyms = new Set(d.held.map(h => h.symbol));
+            const priceOf = {};
+            d.rows.forEach(r => { priceOf[r.symbol] = r.last_price; });
+            const summary = acct === 'All' && Object.keys(byAcct).length > 1 ? accountSummary(byAcct, priceOf) : [];
+            const orphans = Object.values(led.pos).filter(p => !heldSyms.has(p.symbol) && (p.qty == null || p.qty > 0));
+            return (
+              <>
+                {summary.length > 0 && (
+                  <div className="card mom-block">
+                    <div className="mom-block-title">By account</div>
+                    <table className="mom-table">
+                      <thead><tr><th>Account</th><th>Invested</th><th>Value now</th><th>Open gain</th><th>Realised</th></tr></thead>
+                      <tbody>
+                        {summary.map(r => (
+                          <tr key={r.account}>
+                            <td>{r.account}</td><td>{inr(r.cost)}</td><td>{inr(r.value)}</td>
+                            <td><Chg v={r.unrealisedPct} d={1} /></td><td>{inr(r.realised)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <div className="mom-meta">Open gain and value cover stocks in this ranking only.</div>
+                  </div>
+                )}
+                {orphans.length > 0 && (
+                  <div className="card mom-block">
+                    <div className="mom-block-title">You still hold, but the model has dropped them</div>
+                    {orphans.map(p => (
+                      <div key={p.symbol} className="mom-hist-row" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+                        <div><b>{p.symbol}</b> · avg ₹{price(p.avg)}{p.qty != null ? ` × ${p.qty}` : ''}
+                          {priceOf[p.symbol] && p.avg ? <> · now ₹{price(priceOf[p.symbol])} (<Chg v={priceOf[p.symbol] / p.avg - 1} d={1} />)</> : null}</div>
+                        {editing && editing.symbol === p.symbol ? (
+                          <TxnForm side={editing.side} form={form} setForm={setForm} saving={saving} err={saveErr}
+                            left={leftFor(p.symbol)} accounts={accountsForForm} onSave={saveTxn} onCancel={() => setEditing(null)} />
+                        ) : (
+                          <button className="mom-link" onClick={() => openTxn(p.symbol, 'SELL', priceOf[p.symbol])}>record sale</button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="card mom-block">
+                  <div className="mom-block-title">Your realised profit and loss{acct === 'All' ? '' : ` · ${acct}`}</div>
+                  {led.realised.length === 0 ? (
+                    <div className="mom-name">No sales recorded yet. Use "sell" under a stock when you exit.</div>
+                  ) : (
+                    <>
+                      <div className="mom-name" style={{ fontSize: 15, marginBottom: 6 }}>
+                        Total <b>{inr(led.realisedTotal)}</b> (<Chg v={led.realisedPct} d={1} /> on the cost of what you sold)
+                      </div>
+                      <table className="mom-table">
+                        <thead><tr><th>Stock</th><th>Sold</th><th>Avg buy</th><th>Avg sell</th><th>Profit / loss</th></tr></thead>
+                        <tbody>
+                          {led.realised.map(r => (
+                            <tr key={r.symbol}>
+                              <td>{r.symbol}{r.left > 0 ? <div className="mom-name">{r.left} still held</div> : null}</td>
+                              <td>{r.soldQty}</td><td>{price(r.avgBuy)}</td><td>{price(r.avgSell)}</td>
+                              <td><b>{inr(r.pnl)}</b><div><Chg v={r.pct} d={1} /></div></td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <div className="mom-meta">Average-cost method, before brokerage and tax. Matches how most brokers show P&amp;L, but check your contract note for tax.</div>
+                    </>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+
           {dv.closed.length === 0 ? (
             <div className="loading">Nothing sold yet.</div>
           ) : (

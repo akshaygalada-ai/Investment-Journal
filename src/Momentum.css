@@ -39,3 +39,5 @@
 .mom-buy-form input { font-size: 14px; padding: 6px; border: 1px solid #cbd5e1; border-radius: 6px; width: 100%; box-sizing: border-box; }
 .mom-buy-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .mom-buy-err { color: #991b1b; font-size: 11px; }
+
+.mom-trades { margin-top: 6px; font-size: 11px; color: #334155; line-height: 1.7; }
