@@ -125,3 +125,56 @@ export function matchJournal(entries, name) {
   }
   return null;
 }
+
+
+// ---- your own buys (actual fills) versus the Nifty 50 on the same dates ----
+export function niftyAt(series, date) {
+  if (!date || !series || !series.length) return null;
+  let best = null;
+  for (const p of series) {
+    if (p.price_date <= date) best = p; else break;
+  }
+  return best;
+}
+
+export function myPortfolio(held, buys, nifty) {
+  const last = nifty && nifty.length ? nifty[nifty.length - 1] : null;
+  const map = {};
+  (buys || []).forEach(b => { map[b.symbol] = b; });
+  const rows = {};
+  const list = [];
+  (held || []).forEach(h => {
+    const b = map[h.symbol];
+    if (!b) return;
+    const bp = Number(b.buy_price);
+    const qty = b.qty == null || b.qty === '' ? null : Number(b.qty);
+    const myRet = h.price && bp ? h.price / bp - 1 : null;
+    const nb = niftyAt(nifty, b.buy_date);
+    const niftyRet = nb && last && nb.close ? last.close / nb.close - 1 : null;
+    const row = {
+      buy: bp, qty, date: b.buy_date, myRet, niftyRet,
+      excess: myRet != null && niftyRet != null ? myRet - niftyRet : null,
+      invested: qty && bp ? qty * bp : null,
+      value: qty && h.price ? qty * h.price : null,
+    };
+    rows[h.symbol] = row;
+    list.push(row);
+  });
+  const moneyWeighted = list.length > 0 && list.every(r => r.invested != null);
+  const w = r => (moneyWeighted ? r.invested : 1);
+  const comparable = list.filter(r => r.myRet != null && r.niftyRet != null);
+  const wsum = comparable.reduce((s, r) => s + w(r), 0);
+  const mine = wsum ? comparable.reduce((s, r) => s + w(r) * (1 + r.myRet), 0) / wsum - 1 : null;
+  const nif = wsum ? comparable.reduce((s, r) => s + w(r) * (1 + r.niftyRet), 0) / wsum - 1 : null;
+  const all = list.filter(r => r.myRet != null);
+  const asum = all.reduce((s, r) => s + w(r), 0);
+  const myAll = asum ? all.reduce((s, r) => s + w(r) * (1 + r.myRet), 0) / asum - 1 : null;
+  return {
+    rows, n: list.length, nCompared: comparable.length, moneyWeighted,
+    myRet: myAll, myRetCompared: mine, niftyRet: nif,
+    excess: mine != null && nif != null ? mine - nif : null,
+    invested: moneyWeighted ? list.reduce((s, r) => s + r.invested, 0) : null,
+    value: moneyWeighted ? list.reduce((s, r) => s + (r.value || 0), 0) : null,
+    niftyDate: last ? last.price_date : null,
+  };
+}

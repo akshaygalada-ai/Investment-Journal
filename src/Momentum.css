@@ -31,3 +31,11 @@
 .mom-warn { display: inline-block; font-size: 10px; background: #FEF3C7; color: #92400e; padding: 1px 7px; border-radius: 99px; margin: 3px 4px 0 0; }
 .mom-jr { display: inline-block; font-size: 10px; padding: 1px 7px; border-radius: 99px; margin-top: 3px; font-weight: 600; }
 .mom-jr-none { background: #F1F5F9; color: #64748b; font-weight: 400; }
+
+.mom-link { background: none; border: none; color: #1e40af; font-size: 11px; cursor: pointer; padding: 2px 0; text-decoration: underline; }
+.mom-buy-line { margin-top: 6px; font-size: 11px; color: #334155; white-space: normal; line-height: 1.5; }
+.mom-buy-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 150px; white-space: normal; }
+.mom-buy-form label { font-size: 11px; color: #475569; display: flex; flex-direction: column; gap: 2px; }
+.mom-buy-form input { font-size: 14px; padding: 6px; border: 1px solid #cbd5e1; border-radius: 6px; width: 100%; box-sizing: border-box; }
+.mom-buy-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.mom-buy-err { color: #991b1b; font-size: 11px; }
