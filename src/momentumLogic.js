@@ -1,7 +1,7 @@
 const DAY = 86400000;
 const days = (a, b) => Math.round((new Date(a) - new Date(b)) / DAY);
 
-export function derive({ runs, latestRanks, prevRanks, holdings, trades, cfg }) {
+export function derive({ runs, latestRanks, prevRanks, holdings, trades, cfg, fallback }) {
   const latest = runs[0] || null;
   const prevMap = {};
   (prevRanks || []).forEach(r => { prevMap[r.symbol] = r; });
@@ -41,7 +41,9 @@ export function derive({ runs, latestRanks, prevRanks, holdings, trades, cfg }) 
 
   const held = (holdings || []).map(sym => {
     const r = rowMap[sym];
-    const o = open[sym];
+    // no recorded model entry (portfolio started before entries were tracked): use the user's own buy
+    const fb = fallback && fallback[sym];
+    const o = open[sym] || (fb && fb.price ? { price: fb.price, date: fb.date, rank: null } : null);
     const ret = r && o && o.price && r.last_price ? r.last_price / o.price - 1 : null;
     let status = 'OK';
     if (!r) status = 'REMOVED';

@@ -215,11 +215,17 @@ export default function Momentum() {
     return () => { alive = false; };
   }, [uni]);
 
-  const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg }) : null), [data, cfg]);
+  // your own buys stand in as the entry for stocks the model has no entry record for
+  const fallback = useMemo(() => {
+    const f = {};
+    ((data && data.buys) || []).forEach(b => { f[b.symbol] = { price: Number(b.buy_price), date: b.buy_date }; });
+    return f;
+  }, [data]);
+  const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg, fallback }) : null), [data, cfg, fallback]);
   // the same ranking viewed under the original rules (own holdings, own trades, own exit rank)
   const dOrig = useMemo(() => (data && data.runs.length && data.origOk && data.origHoldings.length
-    ? derive({ ...data, holdings: data.origHoldings, trades: data.origTrades, cfg: { ...cfg, buffer: cfg.origBuffer } })
-    : null), [data, cfg]);
+    ? derive({ ...data, holdings: data.origHoldings, trades: data.origTrades, cfg: { ...cfg, buffer: cfg.origBuffer }, fallback })
+    : null), [data, cfg, fallback]);
   const isOrig = rules === 'orig' && view !== 'week' && !!dOrig;
   const dv = isOrig ? dOrig : d;
   const heldSet = new Set(data ? data.holdings : []);
