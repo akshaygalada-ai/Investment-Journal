@@ -32,9 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 UNIVERSES = {
     "midcap150": dict(
-        portfolio_size=15, buffer_size=22, schedule="monthly", count_range=(140, 160),
-        extra_dates=(dt.date(2026, 12, 14),),   # one-off start on Monday 14 Dec, then the 1st of each month
-        orig=dict(buffer_size=15, schedule="fortnightly"),   # the original method, tracked for comparison
+        portfolio_size=15, buffer_size=15, schedule="fortnightly", count_range=(140, 160),
         urls=[
             "https://niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv",
@@ -43,8 +41,7 @@ UNIVERSES = {
         local_file=os.path.join(HERE, "constituents", "midcap150.csv"),
     ),
     "smallcap250": dict(
-        portfolio_size=20, buffer_size=30, schedule="weekly", count_range=(235, 265),
-        orig=dict(buffer_size=25, schedule="weekly"),
+        portfolio_size=20, buffer_size=25, schedule="weekly", count_range=(235, 265),
         urls=[
             "https://niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv",
             "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv",
@@ -222,16 +219,14 @@ def rank_universe(metrics, constituents):
 
 
 # ---------------------------------------------------------------- schedule
-def rebalance_window(schedule, run_date, extra=()):
+def rebalance_window(schedule, run_date):
     """Return the rebalance date this run is meant to prepare (run on Sunday for Monday),
-    or None. weekly: always. fortnightly: only if the 1st/16th falls in run_date+1..+7.
-    monthly: only if the 1st falls in run_date+1..+7. extra: one-off dates (e.g. a start date)."""
+    or None. weekly: always. fortnightly: only if the 1st/16th falls in run_date+1..+7."""
     if schedule == "weekly":
         return run_date + dt.timedelta(days=1)
-    days = (1, 16) if schedule == "fortnightly" else (1,)
     for k in range(1, 8):
         d = run_date + dt.timedelta(days=k)
-        if d.day in days or d in tuple(extra):
+        if d.day in (1, 16):
             return d
     return None
 
@@ -289,12 +284,6 @@ class Supabase:
         j = r.json()
         return j[0]["holdings"] if j else []
 
-    def select(self, table, params):
-        r = requests.get(f"{self.base}/{table}", headers=self.h, params=params, timeout=30)
-        if not r.ok:
-            raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
-        return r.json()
-
     def upsert(self, table, rows, conflict):
         if not rows:
             return
@@ -317,57 +306,6 @@ def clean(v):
 
 
 # ---------------------------------------------------------------- run
-def run_original_rules(name, cfg, ranked, run_date, db, main_prev):
-    """Track the ORIGINAL rules as a shadow portfolio (never traded; only for comparison).
-    Stored as momentum_state[<name>_orig] with its trades in momentum_shadow_trades.
-    Best-effort: a failure here never fails the real run."""
-    o = cfg.get("orig")
-    if not o or not db:
-        return
-    key = f"{name}_orig"
-    try:
-        prev = db.get_holdings(key)
-        info = dict(ranked.set_index("symbol")[["name", "rank", "last_price"]].to_dict("index"))
-        if not prev and main_prev:
-            # first time: both portfolios held the same stocks, so start the shadow from the real one
-            buys = db.select("momentum_ranks", {"universe": f"eq.{name}", "action": "eq.BUY",
-                                                "select": "run_date,symbol,name,rank,last_price",
-                                                "order": "run_date.asc", "limit": "1000"})
-            last = {}
-            for b in buys:
-                last[b["symbol"]] = b
-            seed = [dict(universe=name, action="BUY", **{k: last[s].get(k) for k in
-                    ("run_date", "symbol", "name", "rank", "last_price")}) for s in main_prev if s in last]
-            db.upsert("momentum_shadow_trades", seed, "run_date,universe,symbol")
-            db.upsert("momentum_state", [dict(universe=key, holdings=list(main_prev),
-                      updated_at=dt.datetime.utcnow().isoformat())], "universe")
-            prev = list(main_prev)
-            print(f"  [original rules] started from the current {len(prev)} holdings")
-        due = rebalance_window(o["schedule"], run_date)
-        if due is None:
-            print("  [original rules] no rebalance this run")
-            return
-        new, actions, gone = update_portfolio(ranked, prev, cfg["portfolio_size"], o["buffer_size"])
-        trades = []
-        for s, a in actions.items():
-            if a == "BUY":
-                trades.append(dict(run_date=str(run_date), universe=name, symbol=s, action="BUY",
-                                   name=clean(info[s]["name"]), rank=clean(info[s]["rank"]),
-                                   last_price=clean(info[s]["last_price"])))
-        for s in gone:
-            i = info.get(s)
-            trades.append(dict(run_date=str(run_date), universe=name, symbol=s, action="SELL",
-                               name=clean(i["name"]) if i else "", rank=clean(i["rank"]) if i else None,
-                               last_price=clean(i["last_price"]) if i else None))
-        db.upsert("momentum_shadow_trades", trades, "run_date,universe,symbol")
-        db.upsert("momentum_state", [dict(universe=key, holdings=new,
-                  updated_at=dt.datetime.utcnow().isoformat())], "universe")
-        print(f"  [original rules] BUY {[t['symbol'] for t in trades if t['action']=='BUY']} "
-              f"SELL {gone}")
-    except Exception as e:  # noqa: BLE001
-        print(f"  [original rules] skipped: {e}")
-
-
 def run_universe(name, cfg, run_date, db):
     print(f"\n=== {name} ===")
     cons = fetch_constituents(cfg)
@@ -381,7 +319,7 @@ def run_universe(name, cfg, run_date, db):
         print(f"    excluded {s}: {why}")
 
     bench = fetch_benchmark(name)
-    due = rebalance_window(cfg["schedule"], run_date, cfg.get("extra_dates", ()))
+    due = rebalance_window(cfg["schedule"], run_date)
     prev = db.get_holdings(name) if db else []
     new, actions, gone = update_portfolio(ranked, prev, cfg["portfolio_size"], cfg["buffer_size"])
     ranked["action"] = ranked["symbol"].map(actions)
@@ -418,9 +356,6 @@ def run_universe(name, cfg, run_date, db):
         if apply:
             db.upsert("momentum_state", [dict(universe=name, holdings=new,
                       updated_at=dt.datetime.utcnow().isoformat())], "universe")
-        # the original-rules comparison portfolio sees the SAME ranking, with its own buffer and schedule;
-        # on its first run it is seeded from the holdings the real portfolio held BEFORE this run
-        run_original_rules(name, cfg, ranked, run_date, db, prev if prev else [])
 
 
 def main():

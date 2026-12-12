@@ -3,10 +3,8 @@ import { supabase } from './supabase';
 import { derive, flagInfo, matchJournal, myPortfolio } from './momentumLogic';
 
 const UNIVERSES = {
-  midcap150: { label: 'Midcap 150', size: 15, buffer: 22, rule: 'Top 15 · rebalance on the 1st of each month · hold until rank 22',
-    origBuffer: 15, origRule: 'Original method: top 15 · rebalance on the 1st and 16th · sell when out of the top 15' },
-  smallcap250: { label: 'Smallcap 250', size: 20, buffer: 30, rule: 'Top 20 · rebalance weekly · hold until rank 30',
-    origBuffer: 25, origRule: 'Original method: top 20 · rebalance weekly · hold until rank 25' },
+  midcap150: { label: 'Midcap 150', size: 15, buffer: 15, rule: 'Top 15 · rebalance 1st & 16th · no buffer' },
+  smallcap250: { label: 'Smallcap 250', size: 20, buffer: 25, rule: 'Top 20 · rebalance weekly · hold until rank 25' },
 };
 const GREEN = '#166534';
 const RED = '#991b1b';
@@ -147,7 +145,6 @@ export default function Momentum() {
   const [form, setForm] = useState({ price: '', qty: '', date: '' });
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState('');
-  const [rules, setRules] = useState('new');
   const cfg = UNIVERSES[uni];
 
   useEffect(() => {
@@ -190,18 +187,9 @@ export default function Momentum() {
         const buysQ = await supabase.from('momentum_buys').select('*').eq('universe', uni);
         const niftyQ = await supabase.from('index_prices').select('price_date,close')
           .eq('symbol', 'NIFTY50').order('price_date', { ascending: true }).limit(1500);
-        // the original-rules comparison portfolio (tolerates the table not existing yet)
-        const shS = await supabase.from('momentum_state').select('holdings').eq('universe', `${uni}_orig`);
-        const shT = await supabase.from('momentum_shadow_trades')
-          .select('run_date,symbol,name,rank,action,last_price').eq('universe', uni)
-          .order('run_date', { ascending: true }).limit(1000);
-        const origOk = !shT.error && !shS.error;
         if (alive) {
           setData({
             runs, latestRanks, prevRanks, holdings, trades: tradesQ.data || [],
-            origOk,
-            origHoldings: origOk && shS.data && shS.data[0] ? shS.data[0].holdings || [] : [],
-            origTrades: origOk ? (shT.data || []) : [],
             buys: buysQ.error ? [] : (buysQ.data || []), nifty: niftyQ.error ? [] : (niftyQ.data || []),
             buysMissing: !!buysQ.error,
           });
@@ -216,16 +204,9 @@ export default function Momentum() {
   }, [uni]);
 
   const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg }) : null), [data, cfg]);
-  // the same ranking viewed under the original rules (own holdings, own trades, own exit rank)
-  const dOrig = useMemo(() => (data && data.runs.length && data.origOk && data.origHoldings.length
-    ? derive({ ...data, holdings: data.origHoldings, trades: data.origTrades, cfg: { ...cfg, buffer: cfg.origBuffer } })
-    : null), [data, cfg]);
-  const isOrig = rules === 'orig' && view !== 'week' && !!dOrig;
-  const dv = isOrig ? dOrig : d;
   const heldSet = new Set(data ? data.holdings : []);
   const mine = useMemo(
     () => (d && data ? myPortfolio(d.held, data.buys || [], data.nifty || []) : null), [d, data]);
-  const mineV = isOrig ? null : mine;
 
   const openEdit = (h) => {
     const b = (data.buys || []).find(x => x.symbol === h.symbol);
@@ -290,22 +271,6 @@ export default function Momentum() {
         ))}
       </div>
 
-      {view !== 'week' && (
-        <div className="filter-row">
-          {[['new', 'My rules'], ['orig', 'Original rules (comparison)']].map(([k, l]) => (
-            <button key={k} onClick={() => { setRules(k); setEditing(null); }}
-              className={`filter-btn ${rules === k ? 'active' : ''}`}
-              style={rules === k ? { background: '#f1f5f9', color: '#0f172a', borderColor: '#0f172a' } : {}}>{l}</button>
-          ))}
-        </div>
-      )}
-      {view !== 'week' && rules === 'orig' && (
-        <div className="mom-meta">
-          {dOrig ? cfg.origRule + '. Paper-tracked only for comparison; entries are the run-day closing prices.'
-            : data && data.origOk === false ? 'Run the new SQL step first (original-rules table is missing).'
-            : 'The original-rules portfolio starts at the next weekly run.'}
-        </div>
-      )}
       {error && <div className="error-msg">{error}</div>}
       {loading && <div className="loading">Loading...</div>}
       {!loading && !error && !d && <div className="loading">No runs yet. Run the workflow on GitHub first.</div>}
@@ -363,65 +328,49 @@ export default function Momentum() {
         <>
           <div className="stats-strip">
             <div className="stat-card" style={{ background: '#f1f5f9' }}>
-              <div className="stat-num" style={{ fontSize: 18 }}><Chg v={dv.avgRet} d={1} /></div>
+              <div className="stat-num" style={{ fontSize: 18 }}><Chg v={d.avgRet} d={1} /></div>
               <div className="stat-label">Avg since entry</div>
             </div>
             <div className="stat-card" style={{ background: '#f1f5f9' }}>
-              <div className="stat-num" style={{ fontSize: 18 }}><Chg v={dv.benchRet} d={1} /></div>
-              <div className="stat-label">Index {dv.benchStart ? `since ${dv.benchStart}` : '(no data yet)'}</div>
+              <div className="stat-num" style={{ fontSize: 18 }}><Chg v={d.benchRet} d={1} /></div>
+              <div className="stat-label">Index {d.benchStart ? `since ${d.benchStart}` : '(no data yet)'}</div>
             </div>
             <div className="stat-card" style={{ background: '#f1f5f9' }}>
-              <div className="stat-num" style={{ fontSize: 18 }}>{dv.held.length}</div>
+              <div className="stat-num" style={{ fontSize: 18 }}>{d.held.length}</div>
               <div className="stat-label">Holdings</div>
             </div>
           </div>
 
-          {dOrig && (
-            <div className="card mom-block">
-              <div className="mom-block-title">New rules vs original rules</div>
-              <table className="mom-table">
-                <thead><tr><th></th><th>My rules</th><th>Original</th></tr></thead>
-                <tbody>
-                  <tr><td>Open holdings, average gain</td><td><Chg v={d.avgRet} d={1} /></td><td><Chg v={dOrig.avgRet} d={1} /></td></tr>
-                  <tr><td>Exited trades, average return</td>
-                    <td>{d.closedSummary.n ? <><Chg v={d.closedSummary.avg} d={1} /> ({d.closedSummary.n})</> : '–'}</td>
-                    <td>{dOrig.closedSummary.n ? <><Chg v={dOrig.closedSummary.avg} d={1} /> ({dOrig.closedSummary.n})</> : '–'}</td></tr>
-                  <tr><td>Different stocks held</td><td colSpan="2">{d.held.filter(h => !dOrig.held.some(o => o.symbol === h.symbol)).length} only in mine · {dOrig.held.filter(h => !d.held.some(o => o.symbol === h.symbol)).length} only in original</td></tr>
-                </tbody>
-              </table>
-              <div className="mom-meta">Both use the same ranking and the same entry prices, so the gap shows only the effect of the hold buffer and rebalance schedule. Judge after several months, not weeks.</div>
-            </div>
-          )}
-          {mineV && mineV.n > 0 && (
+          {mine && mine.n > 0 && (
             <div className="stats-strip">
               <div className="stat-card" style={{ background: '#f1f5f9' }}>
-                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mineV.myRet} d={1} /></div>
-                <div className="stat-label">Your return ({mineV.n} stocks)</div>
+                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mine.myRet} d={1} /></div>
+                <div className="stat-label">Your return ({mine.n} stocks)</div>
               </div>
               <div className="stat-card" style={{ background: '#f1f5f9' }}>
-                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mineV.niftyRet} d={1} /></div>
+                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mine.niftyRet} d={1} /></div>
                 <div className="stat-label">Nifty 50, same dates</div>
               </div>
               <div className="stat-card" style={{ background: '#f1f5f9' }}>
-                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mineV.excess} d={1} /></div>
+                <div className="stat-num" style={{ fontSize: 18 }}><Chg v={mine.excess} d={1} /></div>
                 <div className="stat-label">You vs Nifty 50</div>
               </div>
             </div>
           )}
-          {mineV && mineV.n > 0 && (
+          {mine && mine.n > 0 && (
             <div className="mom-meta">
-              {mineV.moneyWeighted
-                ? `Weighted by money invested (₹${Math.round(mineV.invested).toLocaleString('en-IN')} invested, now ₹${Math.round(mineV.value).toLocaleString('en-IN')}).`
+              {mine.moneyWeighted
+                ? `Weighted by money invested (₹${Math.round(mine.invested).toLocaleString('en-IN')} invested, now ₹${Math.round(mine.value).toLocaleString('en-IN')}).`
                 : 'Some buys have no quantity, so every stock counts equally.'}
-              {mineV.nCompared < mineV.n && ` Nifty comparison covers ${mineV.nCompared} of ${mineV.n} (needs Nifty history from your buy date).`}
+              {mine.nCompared < mine.n && ` Nifty comparison covers ${mine.nCompared} of ${mine.n} (needs Nifty history from your buy date).`}
             </div>
           )}
           {data.buysMissing && <div className="error-msg">Your-buys tables are not created yet. Run the SQL step first.</div>}
 
-          {dv.held.length === 0 ? (
+          {d.held.length === 0 ? (
             <div className="loading">
               {uni === 'midcap150'
-                ? 'The midcap portfolio starts on its first rebalance (the 1st of the month).'
+                ? 'The midcap portfolio starts on its first rebalance (the 1st or 16th).'
                 : 'No holdings yet.'}
             </div>
           ) : (
@@ -431,7 +380,7 @@ export default function Momentum() {
                   <tr><th>Stock</th><th>Entry</th><th>Now</th><th>Gain</th><th>Wks</th><th>Rank</th><th></th></tr>
                 </thead>
                 <tbody>
-                  {dv.held.map(h => {
+                  {d.held.map(h => {
                     const s = STATUS_STYLE[h.status];
                     return (
                       <tr key={h.symbol}>
@@ -452,17 +401,17 @@ export default function Momentum() {
                               <div className="mom-buy-actions">
                                 <button className="btn-sm" disabled={saving} onClick={() => saveBuy(h.symbol)}>{saving ? 'Saving...' : 'Save'}</button>
                                 <button className="btn-sm" disabled={saving} onClick={() => setEditing(null)}>Cancel</button>
-                                {mineV && mineV.rows[h.symbol] && <button className="btn-sm" disabled={saving} onClick={() => removeBuy(h.symbol)}>Remove</button>}
+                                {mine && mine.rows[h.symbol] && <button className="btn-sm" disabled={saving} onClick={() => removeBuy(h.symbol)}>Remove</button>}
                               </div>
                             </div>
-                          ) : mineV && mineV.rows[h.symbol] ? (
+                          ) : mine && mine.rows[h.symbol] ? (
                             <div className="mom-buy-line">
-                              Your buy ₹{price(mineV.rows[h.symbol].buy)}{mineV.rows[h.symbol].qty != null ? ` × ${mineV.rows[h.symbol].qty}` : ''}
-                              {mineV.rows[h.symbol].date ? ` · ${mineV.rows[h.symbol].date}` : ''}<br />
-                              <Chg v={mineV.rows[h.symbol].myRet} d={1} /> vs Nifty <Chg v={mineV.rows[h.symbol].niftyRet} d={1} />
+                              Your buy ₹{price(mine.rows[h.symbol].buy)}{mine.rows[h.symbol].qty != null ? ` × ${mine.rows[h.symbol].qty}` : ''}
+                              {mine.rows[h.symbol].date ? ` · ${mine.rows[h.symbol].date}` : ''}<br />
+                              <Chg v={mine.rows[h.symbol].myRet} d={1} /> vs Nifty <Chg v={mine.rows[h.symbol].niftyRet} d={1} />
                               {' '}<button className="mom-link" onClick={() => openEdit(h)}>edit</button>
                             </div>
-                          ) : isOrig ? null : (
+                          ) : (
                             <button className="mom-link" onClick={() => openEdit(h)}>+ add my buy price</button>
                           )}
                         </td>
@@ -481,18 +430,18 @@ export default function Momentum() {
           )}
 
           <div className="mom-block-title mom-sect">Exited stocks</div>
-          {dv.closed.length === 0 ? (
+          {d.closed.length === 0 ? (
             <div className="loading">Nothing sold yet.</div>
           ) : (
             <>
               <div className="mom-meta">
-                {dv.closedSummary.n} exits · {dv.closedSummary.wins} winners · average return <Chg v={dv.closedSummary.avg} d={1} />
+                {d.closedSummary.n} exits · {d.closedSummary.wins} winners · average return <Chg v={d.closedSummary.avg} d={1} />
               </div>
               <div className="card">
                 <table className="mom-table">
                   <thead><tr><th>Stock</th><th>Entry</th><th>Exit</th><th>Return</th><th>Days</th></tr></thead>
                   <tbody>
-                    {dv.closed.map(c => (
+                    {d.closed.map(c => (
                       <tr key={c.symbol + c.exit_date}>
                         <td><div className="mom-sym">{c.symbol}</div><div className="mom-name">{c.exit_date}</div></td>
                         <td>{price(c.entry)}</td>
@@ -515,7 +464,7 @@ export default function Momentum() {
       {/* ---------------- HISTORY ---------------- */}
       {!loading && d && view === 'history' && (
         <>
-          {dv.history.map(h => (
+          {d.history.map(h => (
             <div key={h.run.run_date} className="card mom-block">
               <div className="mom-block-title">
                 {h.run.run_date}
