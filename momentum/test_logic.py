@@ -66,6 +66,9 @@ def test_rebalance_window():
     assert m.rebalance_window("fortnightly", d(2026, 11, 29)) == d(2026, 12, 1)
     assert m.rebalance_window("fortnightly", d(2026, 12, 6)) is None
     assert m.rebalance_window("fortnightly", d(2026, 12, 13)) == d(2026, 12, 16)
+    assert m.rebalance_window("monthly", d(2026, 12, 13)) is None
+    assert m.rebalance_window("monthly", d(2026, 12, 27)) == d(2027, 1, 1)
+    assert m.rebalance_window("monthly", d(2027, 1, 31)) == d(2027, 2, 1)
 
 
 def test_warning_flags_do_not_change_rank():
@@ -92,6 +95,22 @@ def test_circuit_flag():
     c["S5"] = p
     met, _ = m.compute_metrics(c, dt.date.today())
     assert "CIRCUIT" in str(met.set_index("symbol").loc["S5", "flag"])
+
+
+def test_real_settings():
+    assert m.UNIVERSES["midcap150"]["buffer_size"] == 22 and m.UNIVERSES["midcap150"]["schedule"] == "monthly"
+    assert m.UNIVERSES["smallcap250"]["buffer_size"] == 30 and m.UNIVERSES["smallcap250"]["portfolio_size"] == 20
+
+
+def test_waits_for_vacancy_inside_buffer():
+    """Hold a stock until it falls below the buffer; a better new stock waits until a slot frees up."""
+    order = [f"S{i}" for i in range(1, 41)]
+    prev = [f"S{i}" for i in range(1, 20)] + ["S28"]       # S28 is rank 28, inside a buffer of 30
+    new, act, gone = m.update_portfolio(_ranked(order), prev, 20, 30)
+    assert gone == [] and "S28" in new and act["S20"].startswith("WAIT")
+    prev2 = [f"S{i}" for i in range(1, 20)] + ["S31"]      # S31 is below the buffer -> sold, S20 bought
+    new2, act2, gone2 = m.update_portfolio(_ranked(order), prev2, 20, 30)
+    assert gone2 == ["S31"] and "S20" in new2 and act2["S20"] == "BUY"
 
 
 def test_full_run_with_fakes():
@@ -121,6 +140,55 @@ def test_full_run_with_fakes():
     assert db.tables["momentum_runs"][0]["notes"]["benchmark"]["price"] == 123.0
     assert len(db.tables["momentum_state"][0]["holdings"]) == 20
     assert "traded_value_cr" in db.tables["momentum_ranks"][0]
+
+
+def test_extra_start_date_and_orig_config():
+    cfg = m.UNIVERSES["midcap150"]
+    d = dt.date(2026, 12, 13)                                   # Sunday before Monday 14 Dec
+    assert m.rebalance_window("monthly", d) is None
+    assert m.rebalance_window("monthly", d, cfg["extra_dates"]) == dt.date(2026, 12, 14)
+    assert m.rebalance_window("monthly", dt.date(2026, 12, 20), cfg["extra_dates"]) is None
+    assert m.rebalance_window("monthly", dt.date(2026, 12, 27), cfg["extra_dates"]) == dt.date(2027, 1, 1)
+    assert cfg["orig"] == dict(buffer_size=15, schedule="fortnightly")
+    assert m.UNIVERSES["smallcap250"]["orig"] == dict(buffer_size=25, schedule="weekly")
+
+
+def test_original_rules_shadow():
+    """Shadow portfolio: seeded from the real holdings, then follows buffer 25 while the real one follows 30."""
+    import io, contextlib
+    order = [f"S{i}" for i in range(1, 41)]
+    ranked = _ranked(order)
+    ranked["name"] = ranked["symbol"]; ranked["last_price"] = 100.0
+    held = [f"S{i}" for i in range(1, 20)] + ["S28"]            # S28: inside 30, outside 25
+
+    class DB:
+        def __init__(self): self.t = {}; self.state = {}
+        def get_holdings(self, u): return self.state.get(u, [])
+        def select(self, table, p):
+            return [dict(run_date="2026-12-01", symbol=s, name=s, rank=i + 1, last_price=90.0)
+                    for i, s in enumerate(held)]
+        def upsert(self, table, rows, conf):
+            if table == "momentum_state":
+                for r in rows: self.state[r["universe"]] = r["holdings"]
+            else:
+                self.t.setdefault(table, []).extend(rows)
+
+    db = DB()
+    cfg = dict(m.UNIVERSES["smallcap250"])
+    with contextlib.redirect_stdout(io.StringIO()):
+        m.run_original_rules("smallcap250", cfg, ranked, dt.date(2026, 12, 13), db, held)
+    tr = db.t["momentum_shadow_trades"]
+    seed = [r for r in tr if r["run_date"] == "2026-12-01"]
+    assert len(seed) == 20 and seed[0]["last_price"] == 90.0     # entries copied from the real portfolio
+    sells = [r["symbol"] for r in tr if r["action"] == "SELL"]
+    buys = [r["symbol"] for r in tr if r["action"] == "BUY" and r["run_date"] == "2026-12-13"]
+    assert sells == ["S28"] and buys == ["S20"]                  # original rules sell S28 (rank 28 > 25)
+    assert "S28" not in db.state["smallcap250_orig"] and "S20" in db.state["smallcap250_orig"]
+    # a failure in the shadow must never break the real run
+    class Bad(DB):
+        def get_holdings(self, u): raise RuntimeError("boom")
+    with contextlib.redirect_stdout(io.StringIO()):
+        m.run_original_rules("smallcap250", cfg, ranked, dt.date(2026, 12, 13), Bad(), held)
 
 
 def test_nifty_rows():
