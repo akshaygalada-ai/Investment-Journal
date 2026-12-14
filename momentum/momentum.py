@@ -52,6 +52,20 @@ UNIVERSES = {
         ],
         local_file=os.path.join(HERE, "constituents", "smallcap250.csv"),
     ),
+    # PAPER TEST ONLY (decided 14 Dec 2026): tracked for ~6 months before deciding whether to invest.
+    # optional: if its data fails, the run is not marked failed; min_ranked_frac: microcaps have more
+    # recent listings / thin data, so a lower share of the index has to be rankable.
+    "microcap250": dict(
+        portfolio_size=25, buffer_size=30, schedule="weekly", count_range=(230, 270),
+        paper=True, optional=True, min_ranked_frac=0.6, orig=None,
+        urls=[
+            "https://niftyindices.com/IndexConstituent/ind_niftymicrocap250_list.csv",
+            "https://niftyindices.com/IndexConstituent/ind_niftymicrocap250list.csv",
+            "https://nsearchives.nseindia.com/content/indices/ind_niftymicrocap250_list.csv",
+            "https://archives.nseindia.com/content/indices/ind_niftymicrocap250_list.csv",
+        ],
+        local_file=os.path.join(HERE, "constituents", "microcap250.csv"),
+    ),
 }
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
@@ -134,7 +148,8 @@ def fetch_benchmark(name):
     """Latest index level, stored so the app can compare you with the index. Best-effort."""
     import yfinance as yf
     tickers = {"midcap150": ["NIFTYMIDCAP150.NS", "^NSEMDCP50"],
-               "smallcap250": ["NIFTYSMLCAP250.NS", "^CNXSC"]}.get(name, [])
+               "smallcap250": ["NIFTYSMLCAP250.NS", "^CNXSC"],
+               "microcap250": ["NIFTYMICROCAP250.NS", "NIFTY_MICROCAP250.NS"]}.get(name, [])
     for t in tickers:
         try:
             h = yf.Ticker(t).history(period="10d")["Close"].dropna()
@@ -373,7 +388,7 @@ def run_universe(name, cfg, run_date, db):
     cons = fetch_constituents(cfg)
     closes, volumes = download_prices(list(cons["symbol"]))
     metrics, excluded = compute_metrics(closes, run_date, volumes)
-    if len(metrics) < 0.85 * len(cons):
+    if len(metrics) < cfg.get("min_ranked_frac", 0.85) * len(cons):
         raise RuntimeError(f"Only {len(metrics)}/{len(cons)} ranked - aborting (data problem)")
     ranked = rank_universe(metrics, cons)
     print(f"  ranked {len(ranked)}/{len(cons)}; excluded {len(excluded)}")
@@ -449,8 +464,11 @@ def main():
         try:
             run_universe(name, cfg, run_date, db)
         except Exception as e:
-            failed = True
-            print(f"!! {name} failed: {e}")
+            if cfg.get("optional"):
+                print(f"!! {name} (paper test) failed, run continues: {e}")
+            else:
+                failed = True
+                print(f"!! {name} failed: {e}")
     if db:  # best effort: never fails the run
         try:
             rows = fetch_nifty_history()

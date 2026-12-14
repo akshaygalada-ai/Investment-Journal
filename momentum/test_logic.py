@@ -185,6 +185,34 @@ def test_same_day_rerun_keeps_trades():
     assert db.runs[("2026-12-13", "smallcap250")]["rebalance_applied"] is True
 
 
+def test_microcap_paper_universe():
+    import io, contextlib
+    cfg = m.UNIVERSES["microcap250"]
+    assert cfg["portfolio_size"] == 25 and cfg["buffer_size"] == 30 and cfg["schedule"] == "weekly"
+    assert cfg["paper"] and cfg["optional"] and cfg["orig"] is None
+    assert m.rebalance_window(cfg["schedule"], dt.date(2026, 12, 13)) == dt.date(2026, 12, 14)
+    # 100 index members but only 70 with usable prices: fine for microcap (needs 60%), aborts at the 85% default
+    c = make_closes(n=300, k=70)
+    vol = pd.DataFrame(5_000_000, index=c.index, columns=c.columns)
+    names = list(c.columns) + [f"GONE{i}" for i in range(30)]
+    cons = pd.DataFrame({"symbol": names, "name": names, "industry": "x"})
+    orig = (m.fetch_constituents, m.download_prices, m.fetch_benchmark)
+    m.fetch_constituents = lambda cf: cons
+    m.download_prices = lambda syms: (c, vol)
+    m.fetch_benchmark = lambda name: None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.run_universe("microcap250", dict(cfg), dt.date(2026, 12, 14), None)      # passes
+            try:
+                m.run_universe("smallcap250", dict(m.UNIVERSES["smallcap250"], count_range=(1, 999)),
+                               dt.date(2026, 12, 14), None)
+                raise AssertionError("default 85% rule should have aborted")
+            except RuntimeError as e:
+                assert "aborting" in str(e)
+    finally:
+        m.fetch_constituents, m.download_prices, m.fetch_benchmark = orig
+
+
 def test_extra_start_date_and_orig_config():
     cfg = m.UNIVERSES["midcap150"]
     d = dt.date(2026, 12, 13)                                   # Sunday before Monday 14 Dec

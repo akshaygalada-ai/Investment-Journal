@@ -7,6 +7,8 @@ const UNIVERSES = {
     origBuffer: 15, origRule: 'Original method: top 15 · rebalance on the 1st and 16th · sell when out of the top 15' },
   smallcap250: { label: 'Smallcap 250', size: 20, buffer: 30, rule: 'Top 20 · rebalance weekly · hold until rank 30',
     origBuffer: 25, origRule: 'Original method: top 20 · rebalance weekly · hold until rank 25' },
+  microcap250: { label: 'Microcap 250', size: 25, buffer: 30, paper: true,
+    rule: 'Top 25 · rebalance weekly · hold until rank 30 · PAPER TEST (no money), review in June 2027' },
 };
 const GREEN = '#166534';
 const RED = '#991b1b';
@@ -268,7 +270,7 @@ export default function Momentum() {
   }, [led]);
   const d = useMemo(() => (data && data.runs.length ? derive({ ...data, cfg, fallback }) : null), [data, cfg, fallback]);
   // the same ranking viewed under the original rules (own holdings, own trades, own exit rank)
-  const dOrig = useMemo(() => (data && data.runs.length && data.origOk && data.origHoldings.length
+  const dOrig = useMemo(() => (data && data.runs.length && data.origOk && data.origHoldings.length && cfg.origBuffer
     ? derive({ ...data, holdings: data.origHoldings, trades: data.origTrades, cfg: { ...cfg, buffer: cfg.origBuffer }, fallback })
     : null), [data, cfg, fallback]);
   const isOrig = rules === 'orig' && view !== 'week' && !!dOrig;
@@ -351,6 +353,12 @@ export default function Momentum() {
         <div>
           <div className="app-title">Momentum</div>
           <div className="app-sub">{cfg.rule}</div>
+          {cfg.paper && (
+            <div className="mom-meta" style={{ color: '#92400e' }}>
+              Paper test only: nothing here is a recommendation to invest. Many microcaps trade thinly or hit circuits, so watch the
+              liquidity warnings before you imagine buying any of them.
+            </div>
+          )}
         </div>
       </div>
 
@@ -370,7 +378,7 @@ export default function Momentum() {
         ))}
       </div>
 
-      {view !== 'week' && (
+      {view !== 'week' && cfg.origBuffer && (
         <div className="filter-row">
           {[['new', 'My rules'], ['orig', 'Original rules (comparison)']].map(([k, l]) => (
             <button key={k} onClick={() => { setRules(k); setEditing(null); }}
@@ -379,7 +387,7 @@ export default function Momentum() {
           ))}
         </div>
       )}
-      {view === 'portfolio' && rules === 'new' && accounts.length > 0 && (
+      {view === 'portfolio' && rules === 'new' && accounts.length > 0 && !cfg.paper && (
         <div className="filter-row">
           {['All', ...accounts].map(a => (
             <button key={a} onClick={() => { setAcct(a); setEditing(null); }}
@@ -390,7 +398,7 @@ export default function Momentum() {
           {acct !== 'All' && <button className="mom-link" disabled={saving} onClick={() => renameAccount(acct)}>rename</button>}
         </div>
       )}
-      {view !== 'week' && rules === 'orig' && (
+      {view !== 'week' && cfg.origBuffer && rules === 'orig' && (
         <div className="mom-meta">
           {dOrig ? cfg.origRule + '. Paper-tracked only for comparison; entries are the run-day closing prices.'
             : data && data.origOk === false ? 'Run the new SQL step first (original-rules table is missing).'
@@ -513,6 +521,7 @@ export default function Momentum() {
             <div className="loading">
               {uni === 'midcap150'
                 ? 'The midcap portfolio starts on its first rebalance (the 1st of the month).'
+                : uni === 'microcap250' ? 'The paper portfolio starts at the next weekly run.'
                 : 'No holdings yet.'}
             </div>
           ) : (
@@ -531,7 +540,7 @@ export default function Momentum() {
                           <div className="mom-name">{h.name}</div>
                           <Notes flag={h.flag} traded={h.traded} />
                           <JournalTag entry={matchJournal(entries, h.name)} showEmpty />
-                          {isOrig ? null : editing && editing.symbol === h.symbol ? (
+                          {isOrig || cfg.paper ? null : editing && editing.symbol === h.symbol ? (
                             <TxnForm side={editing.side} form={form} setForm={setForm} saving={saving} err={saveErr}
                               left={leftFor(h.symbol)} accounts={accountsForForm}
                               onSave={saveTxn} onCancel={() => setEditing(null)} />
@@ -582,7 +591,7 @@ export default function Momentum() {
           )}
 
           <div className="mom-block-title mom-sect">Exited stocks</div>
-          {!isOrig && !data.buysMissing && (() => {
+          {!isOrig && !cfg.paper && !data.buysMissing && (() => {
             const heldSyms = new Set(d.held.map(h => h.symbol));
             const priceOf = {};
             d.rows.forEach(r => { priceOf[r.symbol] = r.last_price; });
