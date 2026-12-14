@@ -403,18 +403,34 @@ def run_universe(name, cfg, run_date, db):
 
     if db:
         apply = due is not None
+        # A second run on the same date must not wipe that day's trades: the rerun sees the already
+        # updated holdings, so it would overwrite BUY/SELL with HOLD. Keep what was recorded earlier.
+        kept, kept_sells, was_applied = {}, [], False
+        try:
+            for r in db.select("momentum_ranks", {"universe": f"eq.{name}", "run_date": f"eq.{run_date}",
+                                                  "action": "in.(BUY,SELL)", "select": "symbol,action"}):
+                kept[r["symbol"]] = r["action"]
+            for r in db.select("momentum_runs", {"universe": f"eq.{name}", "run_date": f"eq.{run_date}",
+                                                 "select": "notes,rebalance_applied"}):
+                kept_sells = list((r.get("notes") or {}).get("sells") or [])
+                was_applied = bool(r.get("rebalance_applied"))
+        except Exception as e:  # noqa: BLE001
+            print(f"  (could not read earlier run of the day: {e})")
+        if kept:
+            print(f"  re-run on the same date: keeping earlier trades {sorted(kept.items())}")
         rows = [{k: clean(v) for k, v in dict(
             run_date=str(run_date), universe=name, symbol=r.symbol, name=r.name, industry=r.industry,
             rank=r.rank, ret_1y=r.ret_1y, ret_6m=r.ret_6m, ratio_1y=r.ratio_1y, ratio_6m=r.ratio_6m,
             z_1y=r.z_1y, z_6m=r.z_6m, z_avg=r.z_avg, last_price=r.last_price,
             traded_value_cr=r.traded_value_cr,
-            action=r.action if apply else None, flag=r.flag).items()}
+            action=kept.get(r.symbol) or (r.action if apply else None), flag=r.flag).items()}
             for r in ranked.itertuples()]
         db.upsert("momentum_ranks", rows, "run_date,universe,symbol")
         db.upsert("momentum_runs", [dict(
             run_date=str(run_date), universe=name, as_of=str(ranked["last_date"].max()),
-            n_constituents=len(cons), n_ranked=len(ranked), rebalance_applied=apply,
-            notes=dict(excluded=[f"{s}: {w}" for s, w in excluded], sells=gone, benchmark=bench))], "run_date,universe")
+            n_constituents=len(cons), n_ranked=len(ranked), rebalance_applied=apply or was_applied,
+            notes=dict(excluded=[f"{s}: {w}" for s, w in excluded], sells=sorted(set(gone) | set(kept_sells)),
+                       benchmark=bench))], "run_date,universe")
         if apply:
             db.upsert("momentum_state", [dict(universe=name, holdings=new,
                       updated_at=dt.datetime.utcnow().isoformat())], "universe")

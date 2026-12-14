@@ -142,6 +142,49 @@ def test_full_run_with_fakes():
     assert "traded_value_cr" in db.tables["momentum_ranks"][0]
 
 
+def test_same_day_rerun_keeps_trades():
+    """Running the job twice on one date must not erase that day's BUY/SELL records."""
+    import io, contextlib
+    c = make_closes(n=300, k=60)
+    vol = pd.DataFrame(5_000_000, index=c.index, columns=c.columns)
+    cons = pd.DataFrame({"symbol": list(c.columns), "name": list(c.columns), "industry": "x"})
+
+    class DB:
+        def __init__(self): self.ranks = {}; self.runs = {}; self.state = {}
+        def get_holdings(self, u): return self.state.get(u, [])
+        def select(self, table, p):
+            if table == "momentum_ranks":
+                return [dict(symbol=k[2], action=v["action"]) for k, v in self.ranks.items()
+                        if k[1] == p["universe"][3:] and k[0] == p["run_date"][3:] and v["action"] in ("BUY", "SELL")]
+            if table == "momentum_runs":
+                return [v for k, v in self.runs.items() if k == (p["run_date"][3:], p["universe"][3:])]
+            return []
+        def upsert(self, table, rows, conflict):
+            for r in rows:
+                if table == "momentum_ranks": self.ranks[(r["run_date"], r["universe"], r["symbol"])] = r
+                elif table == "momentum_runs": self.runs[(r["run_date"], r["universe"])] = r
+                elif table == "momentum_state": self.state[r["universe"]] = r["holdings"]
+
+    orig = (m.fetch_constituents, m.download_prices, m.fetch_benchmark)
+    m.fetch_constituents = lambda cfg: cons
+    m.download_prices = lambda syms: (c, vol)
+    m.fetch_benchmark = lambda name: {"ticker": "X", "price": 1.0}
+    try:
+        db = DB()
+        cfg = dict(m.UNIVERSES["smallcap250"], count_range=(1, 999), orig=None)
+        day = dt.date(2026, 12, 13)
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.run_universe("smallcap250", cfg, day, db)           # first run: seeds 20 BUYs
+            first = {k[2] for k, v in db.ranks.items() if v["action"] == "BUY"}
+            assert len(first) == 20
+            m.run_universe("smallcap250", cfg, day, db)           # same-day rerun: holdings already set
+    finally:
+        m.fetch_constituents, m.download_prices, m.fetch_benchmark = orig
+    after = {k[2] for k, v in db.ranks.items() if v["action"] == "BUY"}
+    assert after == first, "rerun erased the day's BUY records"
+    assert db.runs[("2026-12-13", "smallcap250")]["rebalance_applied"] is True
+
+
 def test_extra_start_date_and_orig_config():
     cfg = m.UNIVERSES["midcap150"]
     d = dt.date(2026, 12, 13)                                   # Sunday before Monday 14 Dec
